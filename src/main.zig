@@ -258,13 +258,6 @@ fn scanCommand(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !
         } else return error.Usage;
     }
     if (!list and output == null) return error.Usage;
-    if (infrared) {
-        if (!dpi_given) dpi = 800;
-        if (flatbed or (dpi_y orelse dpi) != dpi or std.mem.indexOfScalar(u32, &scan.sane_ir.resolutions, dpi) == null) {
-            std.log.err("Infrared capture needs film and square pixels at 800, 1600 or 3200 dpi", .{});
-            return error.Usage;
-        }
-    }
     if (!list and dpi_y != null and dpi_y.? != dpi and
         !std.mem.endsWith(u8, output.?, ".tiff") and !std.mem.endsWith(u8, output.?, ".tif")) return error.Usage;
 
@@ -289,9 +282,21 @@ fn scanCommand(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !
     };
     var scanner = try library.open(gpa, device);
     defer scanner.close();
-    var capabilities = try scanner.capabilities(gpa, if (flatbed) .flatbed else .transparency);
+    var capabilities = scanner.capabilities(gpa, if (flatbed) .flatbed else .transparency) catch |err| blk: {
+        if (flatbed or err != error.Unsupported) return err;
+        break :blk try scanner.capabilities(gpa, null);
+    };
     defer capabilities.deinit(gpa);
-    if (!infrared) if (dpi_y) |vertical| {
+    if (infrared and capabilities.sdk_infrared) {
+        if (!dpi_given) dpi = 800;
+        if (flatbed or (dpi_y orelse dpi) != dpi or
+            std.mem.indexOfScalar(u32, &scan.sane_ir.resolutions, dpi) == null)
+        {
+            std.log.err("SDK infrared capture needs film and square pixels at 800, 1600 or 3200 dpi", .{});
+            return error.Usage;
+        }
+    }
+    if (!capabilities.sdk_infrared) if (dpi_y) |vertical| {
         if (capabilities.axis_resolutions == null) {
             std.log.err("{s} {s} does not expose separate X/Y resolution controls for this source; omit --dpi-y", .{ device.vendor, device.model });
             return error.Unsupported;
