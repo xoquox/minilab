@@ -10,6 +10,8 @@ pub const dust = @import("core/dust.zig");
 pub const infrared = @import("core/infrared.zig");
 /// V600 SDK correction, retained for existing captures and their reversible copies.
 pub const sdk_infrared = @import("core/sdk_infrared.zig");
+/// A mild unsharp mask on a developed frame.
+pub const sharpen = @import("core/sharpen.zig");
 pub const encode = @import("core/encode.zig");
 /// Showing film on screen the way it looks on a light table.
 pub const light_table = @import("core/light_table.zig");

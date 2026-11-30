@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.10.2](https://github.com/vdmkenny/minilab/compare/v0.10.1...v0.10.2) (2026-11-28)
+
+
+### Fixes
+
+* Skip the freedesktop Trash test on Windows, where it doesn't link ([#144](https://github.com/vdmkenny/minilab/issues/144)) ([e4a285f](https://github.com/vdmkenny/minilab/commit/e4a285f7217b3545f10b5127ef07a2267a0fa6bd))
+* Skip the Trash data folder test on Windows, where its paths aren't full paths ([#146](https://github.com/vdmkenny/minilab/issues/146)) ([3624618](https://github.com/vdmkenny/minilab/commit/3624618a0658f7af758b20696cfdfe59a14d1aa4))
+
+## [0.10.1](https://github.com/vdmkenny/minilab/compare/v0.10.0...v0.10.1) (2026-11-27)
+
+
+### Fixes
+
+* Review fixes, batch 2: settings in range, roll names, Sync and Paste, safe exports ([#141](https://github.com/vdmkenny/minilab/issues/141)) ([af733e5](https://github.com/vdmkenny/minilab/commit/af733e54431216a88dd181d212395eadc2468edd))
+* Review fixes: safe roll saves, picked grey, infrared scans, shortcuts behind dialogs ([#139](https://github.com/vdmkenny/minilab/issues/139)) ([ac96114](https://github.com/vdmkenny/minilab/commit/ac96114b717835daa86865b389d449dd1fc29599))
+* Review leftovers: finished pictures stay developed, Linux Trash on other disks, safe look saves ([#143](https://github.com/vdmkenny/minilab/issues/143)) ([4d26697](https://github.com/vdmkenny/minilab/commit/4d26697bee2b81c54e218a07a11089f6d298f7b7))
+
+## [0.10.0](https://github.com/vdmkenny/minilab/compare/v0.9.0...v0.10.0) (2026-11-27)
+
+
+### Features
+
+* More film stocks, other names stocks are sold under, and every chart re-read ([#112](https://github.com/vdmkenny/minilab/issues/112)) ([8f26467](https://github.com/vdmkenny/minilab/commit/8f2646793225b631df3a9c52864f8f0a21f1c136))
+* Sharpening, and Develop's sections fold ([#103](https://github.com/vdmkenny/minilab/issues/103)) ([cacf366](https://github.com/vdmkenny/minilab/commit/cacf366bfe476c8050836993cf8834e055063faf))
+* Show pictures in the display's colours on Windows and Linux ([#101](https://github.com/vdmkenny/minilab/issues/101)) ([9f13549](https://github.com/vdmkenny/minilab/commit/9f1354920731ef0779c05a015c54bfd075b93c31))
+
+
+### Fixes
+
+* Colour audit: profile white points, untagged Log export, one rounding to the display, JPEG profiles ([#109](https://github.com/vdmkenny/minilab/issues/109)) ([f0de77b](https://github.com/vdmkenny/minilab/commit/f0de77b8f0c780d87f65173ea884a33005122c97))
+
 ## [0.9.0](https://github.com/vdmkenny/minilab/compare/v0.8.0...v0.9.0) (2026-11-26)
 
 

@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const minilab = @import("minilab");
+const display_colour = @import("../platform/display_colour.zig");
+const Colours = @import("../platform/texture.zig").Colours;
 
 const image = minilab.image;
 const develop = minilab.develop;
@@ -67,8 +69,12 @@ pub const Frame = struct {
     gap_base: ?[3]f32 = null,
     /// Whether `gap_base` is the roll's rather than the frame's own.
     base_from_roll: bool = false,
-    /// The viewer's rendering, in RGBA, the same size as `preview`.
+    /// The viewer's rendering, in sRGB RGBA, the same size as `preview`. The histogram and the
+    /// clipping are measured on it.
     rendered: [][4]u8,
+    /// The same rendering in the display's colours, made from the float rendering in one step
+    /// (`display_colour.fromLinear`). Empty when the display shows sRGB as it is.
+    displayed: std.ArrayList([4]u8) = .empty,
     /// The scan as it is, like a negative on a light table, in RGBA. The viewer shows it for
     /// comparison.
     negative: [][4]u8,
@@ -163,6 +169,7 @@ pub const Frame = struct {
         if (frame.full_scan) |*s| s.deinit(gpa);
         frame.full.deinit(gpa);
         frame.dropPreview(gpa);
+        frame.displayed.deinit(gpa);
         frame.* = undefined;
     }
 
@@ -321,11 +328,20 @@ pub const Frame = struct {
         const shown = try frame.withoutDust(gpa);
         var linear = try look.render(gpa, shown, frame.settings, try catalog.resolve(gpa, io, frame.look));
         defer linear.deinit(gpa);
+        // The viewer's copy is smaller than the scan, so the sharpening's radius is too.
+        try minilab.sharpen.apply(gpa, linear, frame.settings.sharpen, 1 / frame.scale());
         var encoded = try minilab.encode.toSrgb8(gpa, linear);
         defer encoded.deinit(gpa);
         frame.store(encoded);
-        if (frame.removed_tint) |tint| for (frame.rendered, shown.pixels, frame.preview.pixels) |*out, after, before| {
-            if (!std.meta.eql(after, before)) out.* = tinted(out.*, tint);
+        frame.displayed.clearRetainingCapacity();
+        if (display_colour.active()) {
+            try frame.displayed.resize(gpa, frame.rendered.len);
+            display_colour.fromLinear(linear, frame.displayed.items);
+        }
+        if (frame.removed_tint) |tint| for (frame.rendered, 0.., shown.pixels, frame.preview.pixels) |*out, i, after, before| {
+            if (std.meta.eql(after, before)) continue;
+            out.* = tinted(out.*, tint);
+            if (frame.displayed.items.len > 0) frame.displayed.items[i] = tinted(frame.displayed.items[i], tint);
         };
         frame.stale = false;
     }
@@ -355,6 +371,7 @@ pub const Frame = struct {
         pixels: [][4]u8,
         width: usize,
         height: usize,
+        colours: Colours,
     };
 
     /// Renders the square of the scan at full resolution, `side` pixels a side, around the point
@@ -413,12 +430,15 @@ pub const Frame = struct {
         } else {
             var linear = try look.render(gpa, turned, frame.settings, try catalog.resolve(gpa, io, frame.look));
             defer linear.deinit(gpa);
-            minilab.encode.toRgba8(linear, pixels);
+            // At full size. The loupe is round, so the square's edges, where the blur runs out of
+            // picture, don't show.
+            try minilab.sharpen.apply(gpa, linear, frame.settings.sharpen, 1);
+            display_colour.fromLinear(linear, pixels);
             if (frame.removed_tint) |tint| for (pixels, turned_changed.pixels) |*p, c| {
                 if (c) p.* = tinted(p.*, tint);
             };
         }
-        return .{ .pixels = pixels, .width = turned.width, .height = turned.height };
+        return .{ .pixels = pixels, .width = turned.width, .height = turned.height, .colours = if (negative) .srgb else .display };
     }
 
     fn store(frame: *Frame, encoded: image.Encoded8) void {
@@ -447,6 +467,7 @@ fn keepUserChoices(settings: *develop.Settings, keep: develop.Settings) void {
     settings.slide_colour = keep.slide_colour;
     settings.finished = keep.finished;
     settings.dust = keep.dust;
+    settings.sharpen = keep.sharpen;
 }
 
 /// Where a run `length` long, centred on `centre`, starts so that it stays inside the run from
@@ -458,9 +479,6 @@ fn squareStart(centre: f32, length: usize, start: usize, room: usize) usize {
     return @intFromFloat(std.math.clamp(wanted, lowest, highest));
 }
 
-/// How long the longer side of `scan`'s reduced copy should be, when frame `crop` is cut from it.
-/// For a frame of a strip, it's `preview_longest` times the whole number of times the scan is
-/// longer than the frame, so the frame still gets `preview_longest` (up to `strip_longest`).
 /// `source`, a scan or a plane, cut to `area` and turned the way a frame is.
 fn cutAndTurn(gpa: std.mem.Allocator, source: anytype, area: image.Area, quarter_turns: u2, mirrored: bool) !@TypeOf(source) {
     var cut = try source.crop(gpa, area);
@@ -478,6 +496,9 @@ fn tinted(pixel: [4]u8, tint: [4]u8) [4]u8 {
     return out;
 }
 
+/// How long the longer side of `scan`'s reduced copy should be, when frame `crop` is cut from it.
+/// For a frame of a strip, it's `preview_longest` times the whole number of times the scan is
+/// longer than the frame, so the frame still gets `preview_longest` (up to `strip_longest`).
 fn reducedLongest(scan: image.Scan, crop: ?image.Area) usize {
     const area = crop orelse return preview_longest;
     const times = @max(scan.width, scan.height) / @max(1, area.width, area.height);

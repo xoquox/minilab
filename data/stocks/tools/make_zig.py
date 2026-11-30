@@ -3,7 +3,8 @@
 usage: make_zig.py READINGS_DIR STOCKS_ZIG [--dry-run]
 
 For every stock in stocks_meta.py: the table entry (base_density, gamma and density_range from
-the reading, rounded to 0.001) and its curve constant. An entry or constant that already exists
+the reading, rounded to 0.001, or the gamma the maker states where the entry gives
+`stated_gamma`) and its curve constant. An entry or constant that already exists
 under that name is replaced in place; a new entry goes after the entry named in `after`, and a
 new constant at the end of `curve_data`. Run `zig fmt` afterwards to align the number columns.
 """
@@ -56,6 +57,9 @@ def entry_and_const(meta, reading):
         base, rng = None, None
     if rng is not None and any(v is None for v in rng):
         rng = None
+    # A gamma the maker states, written as printed, replaces the curve's slope.
+    stated = meta.get("stated_gamma")
+    gamma_text = ".{ " + ", ".join([stated] * 3) + " }" if stated else triple(gamma)
     entry = (
         "    .{\n"
         f'        .name = "{meta["name"]}",\n'
@@ -63,7 +67,7 @@ def entry_and_const(meta, reading):
         f"        .kind = .{meta['kind']},\n"
         f"        .iso = {meta['iso']},\n"
         f"        .base_density = {triple(base)},\n"
-        f"        .gamma = {triple(gamma)},\n"
+        f"        .gamma = {gamma_text},\n"
         f"        .density_range = {triple(rng)},\n"
         f"        .curves = curve_data.{meta['const']},\n"
         f"        .source = {json.dumps(meta['source'], ensure_ascii=False)},\n"
@@ -90,6 +94,24 @@ def find_entry(src, name):
     return m
 
 
+FIELD = re.compile(r"^        \.(\w+) = .*,$")
+
+
+def with_kept_fields(entry, old):
+    """`entry` with the one-line fields of `old` that it doesn't write itself.
+
+    Fields added to an entry by hand, like `.material` or `.infrared`, aren't in the readings.
+    They go at the end of the entry, in the order they had.
+    """
+    written = {m.group(1) for m in map(FIELD.match, entry.splitlines()) if m}
+    kept = [line for line in old.splitlines() if (m := FIELD.match(line)) and m.group(1) not in written]
+    if not kept:
+        return entry
+    closing = "    },\n"
+    assert entry.endswith(closing)
+    return entry[: -len(closing)] + "".join(line + "\n" for line in kept) + closing
+
+
 def find_const(src, name):
     m = re.search(r"    const " + re.escape(name) + r": \[3\]\[\]const Point = \.\{\n.*?\n    \};\n", src, re.S)
     if m:
@@ -113,7 +135,7 @@ def main():
         entry, const = entry_and_const(meta, reading)
         m = find_entry(src, meta["name"])
         if m:
-            src = src[: m.start()] + entry + src[m.end() :]
+            src = src[: m.start()] + with_kept_fields(entry, m.group(0)) + src[m.end() :]
             action = "replaced"
         else:
             a = find_entry(src, meta["after"])

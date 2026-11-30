@@ -198,17 +198,21 @@ low-resolution scan of the whole area.
 - If that SANE doesn't load, or on Linux, minilab loads the system's libsane, with the system's
   own configuration.
 - Options are set by name. SANE's standard names (`source`, `mode`, `depth`, `resolution`,
-  `tl-x`, `tl-y`, `br-x`, `br-y`, `preview`) work with every backend. Backend-specific ones, like
+  `tl-x`, `tl-y`, `br-x`, `br-y`) work with every backend. Backend-specific ones, like
   epkowa's `film-type` and `gamma-correction`, come from a scanner profile or from raw setup
   (both below).
 - Scan's resolution menu only lists what works raw. minilab puts the scanner in its raw setup,
   then tries each resolution the backend lists and keeps the ones it takes as they are, still at
   16 bits.
-- Cancel calls `sane_cancel`. On the V200 the plugin then reads the rest of the scan anyway, so
-  that the scanner stays usable. That takes as long as the rest of the scan would have, so the UI
-  shows "finishing" until it's done.
+- Cancel doesn't stop a scan part-way: calling `sane_cancel` in the middle of one leaves the V200
+  stuck until it's switched off. minilab reads the scan to the end and drops it, and only then
+  calls `sane_cancel`. That takes as long as the rest of the scan would have, so the UI shows
+  "finishing" until it's done.
 - sane-backends ships a `test` backend that makes up frames (Homebrew has `libsane-test.so`).
   The tests use it where libsane is installed, so the SANE code gets tested without a scanner.
+- The tests also have a scanner of their own (`src/scan/sane_fake.zig`), which stands in for
+  libsane's functions and needs nothing installed. It sends colour in one frame or three, and
+  infrared in each way drivers send it, and counts any `sane_cancel` that comes mid-scan.
 
 **TWAIN (Windows).**
 
@@ -297,7 +301,11 @@ pipeline works in linear light. Each frame is saved as developed, with `finished
 positive at an exposure of 1, which gives back the picture as it was. Automatic settings and Reset
 leave a finished frame that way, and the look, saturation and exposure still work on top. A roll
 that starts with JPEGs has Finished scans as its input; its film type and stock stay what the film
-was, as metadata. A JPEG's embedded ICC profile isn't used yet: lab scans are almost always sRGB.
+was, as metadata. Lab scans are almost always sRGB, but a camera or a lab's software can tag a JPEG
+with another space, like Adobe RGB or Display P3. Then it's converted from its embedded ICC profile
+to linear sRGB as it's read, relative colorimetric, as GIMP and darktable import. Colours outside
+sRGB clip there. A JPEG with no profile, or one that can't be used, is taken as sRGB, which is
+what the ICC and browsers assume.
 
 **Folders and the library on disk.** `minilab import` and a drop on a roll's row take folders: a
 folder stands for the scans directly in it, in natural order (2 before 10). The app looks at the
@@ -472,7 +480,14 @@ Each stage has its own settings. Dust removal, when it's on, works on the frame'
    After that comes the look (section 9), then saturation: each pixel mixed with its own
    luminance in linear light, which keeps its hue and its luminance.
 7. **Output.** What Develop produces is linear light from 0 to 1, in the scanner's RGB, which we
-   take as having Rec. 709's primaries. The viewer shows it sRGB-encoded. Export converts it to
+   take as having Rec. 709's primaries. The viewer shows it sRGB-encoded, in the display's own
+   colours: macOS converts the window to each display itself, and on Windows and Linux pictures
+   are converted to the display's ICC profile as they go to the GPU (`platform/display_colour.zig`),
+   so a wide-gamut display doesn't show them oversaturated. The viewer and the loupe go straight
+   from Develop's floats to the display at 16 bits and dither down to 8 with a 4 × 4 ordered
+   pattern, so they're rounded once, as GIMP and darktable do it, and smooth gradients don't band.
+   The histogram and the clipping marks still count the sRGB values, which is what an export to
+   sRGB would hold. Thumbnails and the Scan preview are converted from 8-bit sRGB. Export converts it to
    linear Rec. 2020 (with ITU-R BT.2087's matrix), and Little CMS then converts that to the export
    space: sRGB, Display P3, Adobe RGB or ProPhoto RGB. The space's ICC profile is embedded in the
    file.
@@ -485,8 +500,8 @@ is the picture. The look and saturation still apply. A colour slide shot with a 
 more step, because the roll's scan of it is in the camera's own colour. So at import, the frame
 keeps the RAW file's colour information (`develop.SlideColour`): the camera's white balance as shot,
 for the light behind the film (or its daylight balance, where the file doesn't have one), then the
-camera's matrix to sRGB. With a flat field, which has already made the light white, only the matrix
-applies. Slides imported by development builds from before this was added keep the camera's raw
+camera's matrix to sRGB. A flat field doesn't change this: each channel is divided by its own
+brightest value, which evens the light out and leaves its colour as it was. Slides imported by development builds from before this was added keep the camera's raw
 colour.
 
 ### Automatic settings
@@ -572,6 +587,38 @@ A scan that comes with an infrared plane can find its dust from that instead, wi
 guess: [infrared.md](infrared.md) explains it. It shares this fill for the defects too dense to
 bring back.
 
+### Sharpening
+
+Scans are a little soft, from the scanner's optics and the film itself, so Develop has a mild
+sharpening, the capture sharpening photo editors offer. The Sharpen box, which heads its own
+section, turns it on, and it's off to begin with. Like every develop setting it's saved with the
+frame and applied whenever the frame is shown or exported; the scan never changes. Sync copies it
+too.
+
+It's an unsharp mask (`core/sharpen.zig`), as the established tools have it:
+
+- **Lightness only.** It works on CIE L* and scales each pixel's colour by how much its luminance
+  changed, so colours don't fringe: darktable and RawTherapee sharpen lightness, and RawTherapee's
+  capture sharpening carries the change back to RGB as this ratio.
+- **Radius**, 0.3 to 3 pixels of the full scan, 0.9 to begin with: the Gaussian's sigma, as in
+  darktable, GEGL and ImageMagick. Capture sharpening rarely goes past one or two pixels.
+- **Amount**, 0 to 1.5, 0.5 to begin with, darktable's default.
+- **Threshold**, 0 to 5 L*, 0.5 to begin with, darktable's soft threshold: detail smaller than it
+  is grain or noise and is left out, and the rest is shrunk by it, so grain isn't sharpened into
+  noise.
+
+The radius is measured on the full scan and shrinks with a smaller copy, as darktable scales it,
+so Develop's viewer shows what a scaled-down export would look like. On the viewer's copy that's
+usually under a pixel, so it shows little there: like Lightroom, judge sharpening at 1:1, in the
+loupe, which sharpens at full size. Thumbnails are too small for it to show, and aren't sharpened.
+
+Sources: [darktable's sharpen](https://github.com/darktable-org/darktable/blob/master/src/iop/sharpen.c),
+[RawTherapee's capture sharpening](https://github.com/RawTherapee/RawTherapee/blob/dev/rtengine/capturesharpening.cc)
+and [unsharp mask](https://github.com/RawTherapee/RawTherapee/blob/dev/rtengine/ipsharpen.cc),
+[GEGL's unsharp mask](https://gitlab.gnome.org/GNOME/gegl/-/raw/master/operations/common/unsharp-mask.c),
+[ImageMagick's options](https://imagemagick.org/command-line-options/) and
+[Adobe on sharpening in Lightroom](https://www.adobe.com/learn/lightroom-cc/web/sharpen-photos).
+
 The idea comes from Tea and Tech Time's [automatic sensor dust
 removal](https://teaandtechtime.com/automatic-sensor-dust-removal/), for digital camera pictures:
 threshold against the neighbourhood, merge busy areas into big blobs, and fill the small blobs that
@@ -579,6 +626,12 @@ are left. Its code is GPL-3.0 and uses OpenCV, so minilab's is written from the 
 code.
 
 ## 8. Settings and sync
+
+Develop's settings come in sections, in the order the work goes: Preset (film type, stock, look
+and tone), the film base, Density, Inversion, Color balance (the white balance first), then Remove
+dust and Sharpen. Each heading has an icon and a chevron, and opens and closes its section, so you
+keep open only what you're working on. Which are open is a preference
+(`preferences.DevelopSections`), the same for every frame and library, and stays as you left it.
 
 Every frame has a settings file of its own. It holds the crop, the turns, the film base, the look
 by name and every develop setting, fully worked out. So a frame you open again later renders the
@@ -592,7 +645,7 @@ and rejected frames start out unchosen. A frame whose rating changes in Develop 
 the filter; frames you pick by hand otherwise stay picked.
 
 Sync copies some of one frame's settings to the roll's other frames. You choose the groups: the
-look (with tone and saturation), the white balance and dust removal are on by default; density,
+look (with tone and saturation), the white balance, dust removal and sharpening are on by default; density,
 film base, and crop with turns are there when you want them. Whatever isn't synced, each frame keeps: its own
 saved settings, or, if it was never developed, automatic ones measured on its thumbnail. An
 automatic white balance is always worked out again on each frame.
@@ -617,7 +670,9 @@ white balance. The stock presets are built into the program (`src/presets/stocks
   log exposure, then on to the density the curve's straight line would give at that exposure,
   measured from the base. So the base stays at 0, the toe opens up, and the straight part keeps
   its contrast. The straight line is fitted to the middle of the curve's density range (25 to 85
-  percent), so it straightens the actual curve it comes from. Right at the base the toe is nearly
+  percent), so it straightens the actual curve it comes from. Within that, it only takes the part
+  at least half as steep as the curve's steepest, the rule data/stocks/README.md finds gamma by,
+  so a long shoulder like ORWO Wolfen NC500's doesn't flatten the line. Right at the base the toe is nearly
   flat: Superia X-TRA 400's would need stretching 15 to 35 times there, which would only blow up
   the grain, so the stretch stops at 3 times. Each layer becomes a 33-point table. It's applied
   after the density matrix, and the automatic settings use it too.
@@ -686,7 +741,10 @@ once it's released. If a look can't be read, the frame develops as Neutral, with
 **Tone:** Standard is darktable's curve as set. Soft and Hard use 0.8 and 1.25 times its
 contrast. Linear has no contrast curve and no roll-off, so it's linear in the film's exposure, and
 Log stores the density itself, from 0 to 1. Linear and Log are flat starting points for grading in
-other software.
+other software. A Log file holds the density in any colour space chosen: export writes it as it is,
+with no colour profile, as density formats like Cineon and DPX are (their headers say what they
+hold; ICC has no say). A profile would invite other apps to convert the numbers, and an untagged
+file is taken as sRGB, which passes them through.
 
 **White balance:** the modes from section 7.
 
@@ -953,7 +1011,6 @@ Still open:
   V200's linearity hasn't been measured with a wedge.
 - Slides use the scanner's colour as it is, or the camera's matrix. An input profile made from an
   IT8.7/1 transparency target isn't built.
-- The viewer shows sRGB and doesn't use the display's ICC profile.
 - HEIC with a gain map: the codecs minilab builds don't write HEIC yet.
 - Exact stock values could come from a calibration frame on each stock (a grey card, bracketed
   over several stops), saved per stock and scanner. That isn't built.

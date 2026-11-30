@@ -36,12 +36,15 @@ const formats = @import("../frames/formats.zig");
 const framing = @import("framing.zig");
 const infrared = @import("infrared.zig");
 const dust = @import("dust.zig");
+const sharpen = @import("sharpen.zig");
 const stocks = @import("../presets/stocks.zig");
 const file_input = @import("input.zig");
 const FlatField = @import("flat_field.zig").FlatField;
 pub const Field = @import("export_metadata.zig").Field;
 
 pub const info_file = "roll.json";
+/// Whitespace trimmed from editable roll fields.
+pub const field_whitespace = " \t\r\n";
 pub const scans_dir = "scans";
 pub const frames_dir = "frames";
 pub const exports_dir = "exports";
@@ -98,6 +101,70 @@ pub const Transfer = enum { copy, move };
 pub const Added = struct {
     first: usize,
     count: usize,
+    native_failed: bool = false,
+};
+
+/// Native files spooled on the scan thread. Copies borrow the same paths; the owner calls
+/// deinit once after the roll has moved the files or the queued result has been discarded.
+pub const NativeArchive = struct {
+    io: Io,
+    rgb: []u8,
+    ir: ?[]u8 = null,
+    dpi: [2]f32,
+
+    /// Each encoded TIFF is written and freed before resampling the capture.
+    pub fn write(gpa: std.mem.Allocator, io: Io, roll_path: []const u8, scan: image.Scan, plane: ?image.Plane, dpi: [2]f32) !NativeArchive {
+        var archive: NativeArchive = .{ .io = io, .rgb = undefined, .dpi = dpi };
+        archive.rgb = rgb: {
+            const bytes = try encodeRawAxes(gpa, scan, dpi[0], dpi[1]);
+            defer gpa.free(bytes);
+            break :rgb try spool(gpa, io, roll_path, bytes);
+        };
+        errdefer archive.deinit(gpa);
+        if (plane) |infrared_plane| {
+            const bytes = try tiff.writePlane(gpa, infrared_plane, .{ .dpi = dpi[0], .dpi_y = dpi[1] });
+            defer gpa.free(bytes);
+            archive.ir = try spool(gpa, io, roll_path, bytes);
+        }
+        return archive;
+    }
+
+    fn spool(gpa: std.mem.Allocator, io: Io, roll_path: []const u8, bytes: []const u8) ![]u8 {
+        const folder = try std.fs.path.join(gpa, &.{ roll_path, scans_dir });
+        defer gpa.free(folder);
+        try Io.Dir.cwd().createDirPath(io, folder);
+        var random: u64 = undefined;
+        while (true) {
+            io.random(std.mem.asBytes(&random));
+            const path = try std.fmt.allocPrint(gpa, "{s}{c}.native-{x}.tiff", .{ folder, std.fs.path.sep, random });
+            errdefer gpa.free(path);
+            const file = Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    gpa.free(path);
+                    continue;
+                },
+                else => return err,
+            };
+            errdefer Io.Dir.cwd().deleteFile(io, path) catch {};
+            {
+                defer file.close(io);
+                try file.writeStreamingAll(io, bytes);
+                try file.sync(io);
+            }
+            return path;
+        }
+    }
+
+    pub fn deinit(archive: *NativeArchive, gpa: std.mem.Allocator) void {
+        for ([_]?[]u8{ archive.rgb, archive.ir }) |path| if (path) |p| {
+            Io.Dir.cwd().deleteFile(archive.io, p) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => std.log.warn("can't remove unused native archive: {t}", .{err}),
+            };
+            gpa.free(p);
+        };
+        archive.* = undefined;
+    }
 };
 
 /// What a roll is. Anything the user types is free text.
@@ -135,7 +202,7 @@ pub fn detailValues(gpa: std.mem.Allocator, rolls: []const Roll, which: Detail) 
     var values: std.ArrayList([]const u8) = .empty;
     errdefer values.deinit(gpa);
     for (rolls) |*r| {
-        const value = std.mem.trim(u8, r.detail(which) orelse continue, " \t\r\n");
+        const value = std.mem.trim(u8, r.detail(which) orelse continue, field_whitespace);
         if (value.len == 0) continue;
         for (values.items) |seen| {
             if (std.ascii.eqlIgnoreCase(seen, value)) break;
@@ -160,7 +227,9 @@ pub const FrameSettings = struct {
     infrared: ?[]const u8 = null,
     /// Unresampled capture, retained when the scanner used rectangular pixels.
     native_scan: ?[]const u8 = null,
+    /// Untouched IR file on the native pixel grid, before resampling and registration.
     native_infrared: ?[]const u8 = null,
+    /// Original X and Y pixels per inch for the native RGB or IR archive.
     capture_dpi: ?[2]f32 = null,
     /// Legacy V600 SDK originals and precomputed corrections, kept reversible.
     original_scan: ?[]const u8 = null,
@@ -223,15 +292,17 @@ pub const Roll = struct {
     numbers: std.ArrayList(usize) = .empty,
 
     /// Creates a roll folder named after `info.name` in `library`. Fails with `error.RollExists`
-    /// if the library already has a roll with that name, and with `error.BadRollName` if the name
-    /// can't be a single folder.
+    /// if the library already has anything with that name, a roll or not, and with
+    /// `error.BadRollName` if the name can't be a single folder.
     pub fn create(gpa: std.mem.Allocator, io: Io, library: []const u8, info: Info) !Roll {
         if (!validName(info.name)) return error.BadRollName;
         var roll: Roll = .{ .arena = .init(gpa), .path = undefined, .info = undefined };
         errdefer roll.arena.deinit();
         const arena = roll.arena.allocator();
         roll.path = try std.fs.path.join(arena, &.{ library, info.name });
-        if (Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ roll.path, info_file }), .{})) |_| {
+        // A folder that's there already isn't ours to fill, even if it isn't a roll: the library's
+        // Looks folder is one, and trashing a roll made in it would take the looks along.
+        if (Io.Dir.cwd().access(io, roll.path, .{})) |_| {
             return error.RollExists;
         } else |_| {}
         roll.info = info;
@@ -282,7 +353,14 @@ pub const Roll = struct {
                 break :frame FrameSettings{ .scan = null };
             };
             upgrade(&frame.settings);
+            // A file edited by hand, or damaged, can hold anything. The code that uses these
+            // numbers counts on their ranges.
+            finite(develop.Settings, &frame.settings, .{});
+            withinRanges(develop.Settings, &frame.settings);
             frame.rating = frame.rating.valid();
+            // A finished picture's settings are what it is, so it's always developed. Reset used
+            // to mark one undeveloped, and it was then measured as film.
+            if (frame.settings.finished) frame.developed = true;
             try roll.frames.append(arena, frame);
             try roll.numbers.append(arena, frameNumber(name).?);
         }
@@ -298,8 +376,19 @@ pub const Roll = struct {
         var temporary = roll.scratch();
         defer temporary.deinit();
         const a = temporary.allocator();
-        const bytes = try std.json.Stringify.valueAlloc(a, roll.info, json_options);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ roll.path, info_file }), .data = bytes });
+        try json_file.write(roll.arena.child_allocator, io, try std.fs.path.join(a, &.{ roll.path, info_file }), roll.info);
+    }
+
+    /// Changes the displayed name without moving the folder or invalidating open paths.
+    /// A failed save keeps the old in-memory name too.
+    pub fn setName(roll: *Roll, io: Io, value: []const u8) !void {
+        const name = std.mem.trim(u8, value, field_whitespace);
+        if (!validName(name)) return error.BadRollName;
+        if (std.mem.eql(u8, roll.info.name, name)) return;
+        const previous = roll.info.name;
+        roll.info.name = try roll.arena.allocator().dupe(u8, name);
+        errdefer roll.info.name = previous;
+        try roll.saveInfo(io);
     }
 
     /// Changes the displayed name without moving the folder or invalidating open paths.
@@ -328,7 +417,7 @@ pub const Roll = struct {
     /// Sets one of the roll's details to `value`, or clears it when `value` is blank, and saves
     /// the roll.
     pub fn setDetail(roll: *Roll, io: Io, which: Detail, value: []const u8) !void {
-        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        const trimmed = std.mem.trim(u8, value, field_whitespace);
         const kept: ?[]const u8 = if (trimmed.len == 0) null else try roll.arena.allocator().dupe(u8, trimmed);
         switch (which) {
             inline else => |d| @field(roll.info, @tagName(d)) = kept,
@@ -342,8 +431,8 @@ pub const Roll = struct {
         const arena = roll.arena.allocator();
         const kept = try arena.alloc(Field, fields.len);
         for (kept, fields) |*k, f| k.* = .{
-            .name = try arena.dupe(u8, std.mem.trim(u8, f.name, " \t\r\n")),
-            .value = try arena.dupe(u8, std.mem.trim(u8, f.value, " \t\r\n")),
+            .name = try arena.dupe(u8, std.mem.trim(u8, f.name, field_whitespace)),
+            .value = try arena.dupe(u8, std.mem.trim(u8, f.value, field_whitespace)),
         };
         roll.info.fields = kept;
         try roll.saveInfo(io);
@@ -444,25 +533,32 @@ pub const Roll = struct {
     /// Like `addScan`, for a scan made at `dpi` pixels per inch, which frame detection needs, and
     /// with its infrared pass, if the scanner made one.
     pub fn addScanAt(roll: *Roll, gpa: std.mem.Allocator, io: Io, bytes: []const u8, dpi: ?f32, infrared_plane: ?image.Plane) !usize {
-        var scan = try pnm.read(gpa, bytes);
-        defer scan.deinit(gpa);
-        return (try roll.addImageWith(gpa, io, scan, .{ .dpi = dpi, .infrared = infrared_plane })).first;
+        return (try roll.addScanWith(gpa, io, bytes, .{ .dpi = dpi, .infrared = infrared_plane })).first;
     }
 
-    /// What a new scan brings besides its pixels.
-    const Extras = struct {
+    /// Imports working pixels with optional native files already spooled by the scan thread.
+    pub fn addScanWith(roll: *Roll, gpa: std.mem.Allocator, io: Io, bytes: []const u8, extras: Extras) !Added {
+        var scan = try pnm.read(gpa, bytes);
+        defer scan.deinit(gpa);
+        return roll.addImageWith(gpa, io, scan, extras);
+    }
+
+    /// What a new scan brings besides its working pixels. Pixel buffers are borrowed.
+    pub const Extras = struct {
         dpi: ?f32 = null,
         /// A camera's colour, which its frames use when they're slides.
         slide: ?develop.SlideColour = null,
-        /// The scan's infrared plane, the size of the scan, as the source gave it.
+        /// The scan's infrared plane, matching the working RGB image.
         infrared: ?image.Plane = null,
+        /// Native files already encoded and closed before making the working image.
+        native: ?NativeArchive = null,
     };
 
     /// Imports the file at `path`, of any kind `input.zig` reads, the way `addImage` does. If
     /// there's a flat field `flat` (the roll's, from `flatField`), a camera frame is divided by it
     /// first. A roll that's still empty and has no flat field takes its input from the file's
-    /// kind. A camera RAW file's colour goes with its frames, for slides. With a flat field, which
-    /// has already made the light behind the film white, only its matrix goes with them.
+    /// kind. A camera RAW file's colour goes with its frames, for slides. A flat field evens the
+    /// light out but leaves its colour, so the frames need the white balance with or without one.
     pub fn importFile(roll: *Roll, gpa: std.mem.Allocator, io: Io, path: []const u8, flat: ?*const FlatField, transfer: Transfer) !Added {
         var read = try file_input.readWith(gpa, io, path, .{ .infrared = true });
         defer read.deinit(gpa);
@@ -472,11 +568,7 @@ pub const Roll = struct {
         }
         if (read.kind.finished()) return roll.addFinished(gpa, io, path, read.scan, transfer);
         if (flat) |f| try f.apply(read.scan);
-        var slide = read.camera;
-        if (flat != null) {
-            if (slide) |*s| s.balance = @splat(1);
-        }
-        return roll.addImageWith(gpa, io, read.scan, .{ .slide = slide, .infrared = read.infrared });
+        return roll.addImageWith(gpa, io, read.scan, .{ .slide = read.camera, .infrared = read.infrared });
     }
 
     /// Saves `scan` as the roll's next scan file, with its thumbnail, and adds a frame for each
@@ -529,6 +621,7 @@ pub const Roll = struct {
         // Frames added before a failure would have no file, so they're removed again.
         errdefer roll.dropFramesFrom(first);
         const name = try roll.nextScanName(raw_extension);
+        const native = if (extras.native) |archive| try roll.keepNative(gpa, io, name, archive) else NativeFiles{};
         const plane_name: ?[]const u8 = if (extras.infrared) |plane| plane_name: {
             if (plane.width != scan.width or plane.height != scan.height) {
                 std.log.warn("{s}'s infrared plane isn't the size of the scan, so it's left out", .{name});
@@ -580,6 +673,9 @@ pub const Roll = struct {
             .height = scan.height,
             .dpi = dpi,
             .infrared = plane_name,
+            .native_scan = native.rgb,
+            .native_infrared = native.ir,
+            .capture_dpi = if (extras.native != null and (native.rgb != null or native.ir != null)) extras.native.?.dpi else null,
             .settings = .{ .kind = roll.info.kind, .slide_colour = extras.slide, .dust = .{ .finder = roll.dustFinder(plane_name != null) } },
         };
         if (found.len == 0) try roll.appendFrame(frame);
@@ -590,7 +686,37 @@ pub const Roll = struct {
             try roll.appendFrame(cropped);
         }
         for (first..roll.frames.items.len) |index| try roll.saveFrame(io, index);
-        return .{ .first = first, .count = roll.frames.items.len - first };
+        return .{ .first = first, .count = roll.frames.items.len - first, .native_failed = native.failed };
+    }
+
+    const NativeFiles = struct { rgb: ?[]const u8 = null, ir: ?[]const u8 = null, failed: bool = false };
+
+    fn keepNative(roll: *Roll, gpa: std.mem.Allocator, io: Io, scan_name: []const u8, archive: NativeArchive) !NativeFiles {
+        var kept: NativeFiles = .{};
+        kept.rgb = roll.keepNativeFile(gpa, io, scan_name, archive.rgb, ".native.tiff") catch |err| failed: {
+            std.log.warn("working scan kept, but native TIFF could not be saved: {t}", .{err});
+            kept.failed = true;
+            break :failed null;
+        };
+        if (archive.ir) |path| kept.ir = roll.keepNativeFile(gpa, io, scan_name, path, ".native.ir.tif") catch |err| failed: {
+            std.log.warn("working scan kept, but native infrared TIFF could not be saved: {t}", .{err});
+            kept.failed = true;
+            break :failed null;
+        };
+        return kept;
+    }
+
+    fn keepNativeFile(roll: *Roll, gpa: std.mem.Allocator, io: Io, scan_name: []const u8, from: []const u8, extension: []const u8) ![]const u8 {
+        const name = try std.fmt.allocPrint(roll.arena.allocator(), "{s}{s}", .{ std.fs.path.stem(scan_name), extension });
+        const path = try std.fs.path.join(gpa, &.{ roll.path, scans_dir, name });
+        defer gpa.free(path);
+        // Never overwrite an archive left by an interrupted import.
+        if (Io.Dir.cwd().access(io, path, .{})) |_| return error.PathAlreadyExists else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try Io.Dir.cwd().rename(from, Io.Dir.cwd(), path, io);
+        return name;
     }
 
     /// How a new frame's dust is found: with infrared when its scan has a plane and the roll's
@@ -662,17 +788,25 @@ pub const Roll = struct {
         roll.frames.appendAssumeCapacity(frame);
     }
 
+    /// The number in the name of frame `index`'s file. It stays the frame's own when another
+    /// frame's file goes, while its index moves up.
+    pub fn numberOf(roll: *const Roll, index: usize) usize {
+        return if (index < roll.numbers.items.len) roll.numbers.items[index] else index + 1;
+    }
+
     pub fn saveFrame(roll: *Roll, io: Io, index: usize) !void {
         var temporary = roll.scratch();
         defer temporary.deinit();
         const a = temporary.allocator();
         // JSON has no infinity or NaN, and a file with one couldn't be read back.
         var frame = roll.frames.items[index];
+        // A frame whose file couldn't be read has only defaults here. Saving them would write
+        // over the file, which a newer minilab may well be able to read.
+        if (frame.scan == null) return error.UnreadableFrame;
         finite(develop.Settings, &frame.settings, .{});
         const bytes = try std.json.Stringify.valueAlloc(a, frame, json_options);
-        const number = if (index < roll.numbers.items.len) roll.numbers.items[index] else index + 1;
-        const name = try std.fmt.allocPrint(a, "{d:0>2}.json", .{number});
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ roll.path, frames_dir, name }), .data = bytes });
+        const name = try std.fmt.allocPrint(a, "{d:0>2}.json", .{roll.numberOf(index)});
+        try json_file.replace(a, io, try std.fs.path.join(a, &.{ roll.path, frames_dir, name }), bytes);
     }
 
     pub fn developedCount(roll: Roll) usize {
@@ -776,7 +910,6 @@ test "a frame whose gap fell on something else takes the roll's base" {
     try std.testing.expectEqual(median, roll.baseFor(4).?);
 }
 
-/// Sorts frame files by number, so `7.json` comes before `10.json`. Names without a number go last.
 /// The file name of the thumbnail of the scan called `scan`, in `buffer`: the scan's own name with
 /// .ppm, which a finished picture's JPEG scan gets too.
 fn thumbnailName(buffer: []u8, scan: []const u8) ![]const u8 {
@@ -843,17 +976,42 @@ fn frameNumber(name: []const u8) ?usize {
     return if (number > 0) number else null;
 }
 
+/// Sorts frame files by number, so `7.json` comes before `10.json`. Names without a number go last.
 fn byNumber(_: void, a: []const u8, b: []const u8) bool {
     const x = std.fmt.parseInt(usize, std.fs.path.stem(a), 10) catch return false;
     const y = std.fmt.parseInt(usize, std.fs.path.stem(b), 10) catch return true;
     return x < y;
 }
 
-/// Whether `name` works as a roll's folder in the library: a single folder, not a path.
+/// Whether `name` works as a roll's folder in the library: a single folder, not a path, with a
+/// name every system we run on takes, so a library can move between them.
 fn validName(name: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(name)) return false;
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-    return std.mem.indexOfAny(u8, name, "/\\:") == null;
+    for (name) |byte| {
+        if (byte < ' ' or std.mem.indexOfScalar(u8, unusable_in_names, byte) != null) return false;
+    }
+    // Windows drops a dot or a space at the end of a name, so the folder would get another name.
+    if (name[name.len - 1] == '.' or name[name.len - 1] == ' ') return false;
+    // Windows keeps these for devices, with any extension: "CON" and "con.txt" are both the console.
+    const stem = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    for (windows_device_names) |device| {
+        if (std.ascii.eqlIgnoreCase(stem, device)) return false;
+    }
+    return true;
 }
+
+/// What a file's name can't have in it on Windows. The first three can't be in a single folder's
+/// name anywhere.
+const unusable_in_names = "/\\:*?\"<>|";
+const windows_device_names = [_][]const u8{
+    "CON",  "PRN",  "AUX",  "NUL",
+    "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3",
+    "LPT4", "LPT5", "LPT6", "LPT7",
+    "LPT8", "LPT9",
+};
 
 /// Replaces every number in `value` that isn't finite with its counterpart in `default`.
 fn finite(comptime T: type, value: *T, default: T) void {
@@ -869,6 +1027,21 @@ fn finite(comptime T: type, value: *T, default: T) void {
             if (!allFinite(o.child, inner)) value.* = null;
         },
         else => {},
+    }
+}
+
+/// Brings every number in `value` that has a range into it. A setting `x` has one when its struct
+/// declares `min_x` and `max_x`, as the dust, infrared and sharpening settings do.
+fn withinRanges(comptime T: type, value: *T) void {
+    const fields = switch (@typeInfo(T)) {
+        .@"struct" => |s| s,
+        else => return,
+    };
+    inline for (fields.field_names, fields.field_types) |name, Member| {
+        const member = &@field(value, name);
+        if (@typeInfo(Member) == .float and @hasDecl(T, "min_" ++ name) and @hasDecl(T, "max_" ++ name)) {
+            member.* = std.math.clamp(member.*, @field(T, "min_" ++ name), @field(T, "max_" ++ name));
+        } else withinRanges(Member, member);
     }
 }
 
@@ -1312,6 +1485,13 @@ test "a roll's name can't take an existing roll or leave the library" {
     try std.testing.expectError(error.RollExists, Roll.create(gpa, io, library, .{ .name = "Roll 1" }));
     try std.testing.expectError(error.BadRollName, Roll.create(gpa, io, library, .{ .name = "../elsewhere" }));
     try std.testing.expectError(error.BadRollName, Roll.create(gpa, io, library, .{ .name = "" }));
+    for ([_][]const u8{ "Roll?", "a|b", "Roll 2.", "Roll 2 ", "con", "LPT1.old", "tab\there", "\xff" }) |name| {
+        try std.testing.expectError(error.BadRollName, Roll.create(gpa, io, library, .{ .name = name }));
+    }
+    try std.testing.expect(validName("Console") and validName("2024.05 Lisbon") and validName("Été"));
+    // A folder that isn't a roll, like the library's Looks, can't become one.
+    try tmp.dir.createDirPath(io, "Looks");
+    try std.testing.expectError(error.RollExists, Roll.create(gpa, io, library, .{ .name = "Looks" }));
     const path = try tmp.dir.realPathFileAlloc(io, "Roll 1", gpa);
     defer gpa.free(path);
     var again = try Roll.open(gpa, io, path);
@@ -1377,35 +1557,65 @@ test "a frame after a gap in the files keeps its own file" {
     try tmp.dir.access(io, "Gaps/frames/04.json", .{});
 }
 
-test "a refused infrared correction stores its plane and retains the original frame" {
+test "a save leaves no half-written file behind, and a frame that couldn't be read isn't saved over" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(folder);
-    var r = try Roll.create(gpa, io, folder, .{ .name = "IR refused" });
-    defer r.close();
-    var raw = try image.Scan.init(gpa, 16, 16);
-    defer raw.deinit(gpa);
-    @memset(raw.pixels, .{ 1000, 30000, 60000 });
-    const ppm = try pnm.write(gpa, u16, raw);
-    defer gpa.free(ppm);
-    const index = try r.addScanAt(gpa, io, ppm, 800, null);
-    const original = r.frames.items[index].scan.?;
-    var ir = try image.Gray.init(gpa, 16, 16);
-    defer ir.deinit(gpa);
-    @memset(ir.pixels, 54000);
-    const pgm = try pnm.writeGray(gpa, ir);
-    defer gpa.free(pgm);
-    try r.attachInfrared(gpa, io, index, null, pgm, 0);
-    const saved = r.frames.items[index];
-    try std.testing.expectEqualStrings(original, saved.activeScan().?);
-    try std.testing.expect(saved.infrared_scan != null and saved.original_scan == null);
-    try std.testing.expect(!saved.infrared_corrected);
-    var thumb = try r.frameThumbnail(gpa, io, index);
-    defer thumb.deinit(gpa);
-    try std.testing.expectEqual(raw.pixels[0], thumb.pixels[0]);
+    const library = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(library);
+    var roll = try Roll.create(gpa, io, library, .{ .name = "Saves" });
+    for (0..2) |_| _ = try roll.addScan(gpa, io, "P6 1 1 255\n\x00\x00\x00");
+    try roll.saveFrame(io, 0);
+    try roll.saveInfo(io);
+    roll.close();
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "Saves/frames/01.json" ++ json_file.partial_suffix, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "Saves/" ++ info_file ++ json_file.partial_suffix, .{}));
+
+    // A frame whose file couldn't be read, say one a newer minilab saved, has no scan (`open`).
+    const path = try tmp.dir.realPathFileAlloc(io, "Saves", gpa);
+    defer gpa.free(path);
+    var again = try Roll.open(gpa, io, path);
+    defer again.close();
+    const before = try tmp.dir.readFileAlloc(io, "Saves/frames/02.json", gpa, .limited(max_json_bytes));
+    defer gpa.free(before);
+    again.frames.items[1].scan = null;
+    again.frames.items[1].rating = .{ .stars = 3 };
+    try std.testing.expectError(error.UnreadableFrame, again.saveFrame(io, 1));
+    const kept = try tmp.dir.readFileAlloc(io, "Saves/frames/02.json", gpa, .limited(max_json_bytes));
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings(before, kept);
+}
+
+test "a frame's settings come into their ranges when the roll is read" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const library = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(library);
+    var roll = try Roll.create(gpa, io, library, .{ .name = "Ranges" });
+    _ = try roll.addScan(gpa, io, "P6 1 1 255\n\x00\x00\x00");
+    roll.close();
+    // Numbers no slider gives: they'd overflow a cast, or make a blur millions of pixels wide.
+    const edited =
+        \\{"scan":"01.ppm","settings":{"contrast":1.5,
+        \\ "sharpen":{"radius":1e20,"amount":-4},
+        \\ "dust":{"threshold":1e9,"infrared":{"threshold":7,"grow":1e12}}}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "Ranges/frames/01.json", .data = edited });
+    const path = try tmp.dir.realPathFileAlloc(io, "Ranges", gpa);
+    defer gpa.free(path);
+    var again = try Roll.open(gpa, io, path);
+    defer again.close();
+    const settings = again.frames.items[0].settings;
+    try std.testing.expectEqual(@as(f32, sharpen.Settings.max_radius), settings.sharpen.radius);
+    try std.testing.expectEqual(@as(f32, sharpen.Settings.min_amount), settings.sharpen.amount);
+    try std.testing.expectEqual(@as(f32, dust.Settings.max_threshold), settings.dust.threshold);
+    try std.testing.expectEqual(@as(f32, infrared.Settings.max_threshold), settings.dust.infrared.threshold);
+    try std.testing.expectEqual(@as(f32, infrared.Settings.max_grow), settings.dust.infrared.grow);
+    // A setting with no range of its own stays as it was saved.
+    try std.testing.expectEqual(@as(f32, 1.5), settings.contrast);
 }
 
 test "renaming preserves the folder, frames, scan pixels and unknown metadata" {
@@ -1444,6 +1654,10 @@ test "renaming preserves the folder, frames, scan pixels and unknown metadata" {
     var raw = try keptScan(&reopened, index);
     defer raw.deinit(gpa);
     try std.testing.expectEqualSlices([3]u16, scan.pixels, raw.pixels);
+    // Later edits use the same writer and keep the newer version's key too.
+    try r.setDetail(io, .lens, "Nikkor 50mm");
+    try r.setFields(io, &.{.{ .name = "Copyright", .value = "Photographer" }});
+    try r.saveInfo(io);
     const bytes = try Io.Dir.cwd().readFileAlloc(io, info_path, gpa, .limited(max_json_bytes));
     defer gpa.free(bytes);
     const extra = try std.json.parseFromSlice(struct { future_rename_test: u32 }, gpa, bytes, .{ .ignore_unknown_fields = true });
@@ -1479,4 +1693,105 @@ test "invalid or failed renames preserve the old name and roll.json" {
     const after = try Io.Dir.cwd().readFileAlloc(io, at, gpa, .limited(max_json_bytes));
     defer gpa.free(after);
     try std.testing.expectEqualStrings(before, after);
+}
+
+test "native archives use source stems, keep both grids and survive reopening" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    var r = try Roll.create(gpa, io, folder, .{ .name = "Native source" });
+    defer r.close();
+    var rgb = try image.Scan.init(gpa, 2, 3);
+    defer rgb.deinit(gpa);
+    @memset(rgb.pixels, .{ 1000, 2000, 3000 });
+    var ir = try image.Plane.init(gpa, 2, 3);
+    defer ir.deinit(gpa);
+    @memset(ir.pixels, .{45000});
+    var archive = try NativeArchive.write(gpa, io, r.path, rgb, ir, .{ 6400, 9600 });
+    defer archive.deinit(gpa);
+    var working = try image.squarePixels(gpa, rgb, archive.dpi);
+    defer working.deinit(gpa);
+    var working_ir = try image.squarePixels(gpa, ir, archive.dpi);
+    defer working_ir.deinit(gpa);
+    const bytes = try pnm.write(gpa, u16, working);
+    defer gpa.free(bytes);
+    const added = try r.addScanWith(gpa, io, bytes, .{ .dpi = 9600, .infrared = working_ir, .native = archive });
+    try std.testing.expect(!added.native_failed);
+    var reopened = try Roll.open(gpa, io, r.path);
+    defer reopened.close();
+    const frame = reopened.frames.items[added.first];
+    try std.testing.expectEqualStrings("01.native.tiff", frame.native_scan.?);
+    try std.testing.expectEqualStrings("01.native.ir.tif", frame.native_infrared.?);
+    try std.testing.expectEqual([2]f32{ 6400, 9600 }, frame.capture_dpi.?);
+    try std.testing.expectEqual(@as(?f32, 9600), frame.dpi);
+    try std.testing.expectEqual(@as(usize, 3), frame.width);
+    try std.testing.expectEqual(@as(usize, 3), frame.height);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, archive.rgb, .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, archive.ir.?, .{}));
+    const native_path = try std.fs.path.join(gpa, &.{ r.path, scans_dir, frame.native_scan.? });
+    defer gpa.free(native_path);
+    var native = try file_input.read(gpa, io, native_path);
+    defer native.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), native.scan.width);
+    try std.testing.expectEqual(@as(usize, 3), native.scan.height);
+    try std.testing.expectEqualSlices([3]u16, rgb.pixels, native.scan.pixels);
+    const ir_path = try std.fs.path.join(gpa, &.{ r.path, scans_dir, frame.native_infrared.? });
+    defer gpa.free(ir_path);
+    const ir_bytes = try Io.Dir.cwd().readFileAlloc(io, ir_path, gpa, .limited(1 << 20));
+    defer gpa.free(ir_bytes);
+    var native_ir = try tiff.readPlane(gpa, ir_bytes);
+    defer native_ir.deinit(gpa);
+    try std.testing.expectEqualSlices([1]u16, ir.pixels, native_ir.pixels);
+}
+
+test "discarding a queued native archive removes its temporary files" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    var rgb = try image.Scan.init(gpa, 1, 1);
+    defer rgb.deinit(gpa);
+    rgb.pixels[0] = .{ 1000, 2000, 3000 };
+    var archive = try NativeArchive.write(gpa, io, folder, rgb, null, .{ 6400, 9600 });
+    const path = try gpa.dupe(u8, archive.rgb);
+    defer gpa.free(path);
+    try Io.Dir.cwd().access(io, path, .{});
+    archive.deinit(gpa);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, path, .{}));
+}
+
+test "a refused infrared correction stores its plane and retains the original frame" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    var r = try Roll.create(gpa, io, folder, .{ .name = "IR refused" });
+    defer r.close();
+    var raw = try image.Scan.init(gpa, 16, 16);
+    defer raw.deinit(gpa);
+    @memset(raw.pixels, .{ 1000, 30000, 60000 });
+    const ppm = try pnm.write(gpa, u16, raw);
+    defer gpa.free(ppm);
+    const index = try r.addScanAt(gpa, io, ppm, 800, null);
+    const original = r.frames.items[index].scan.?;
+    var ir = try image.Gray.init(gpa, 16, 16);
+    defer ir.deinit(gpa);
+    @memset(ir.pixels, 54000);
+    const pgm = try pnm.writeGray(gpa, ir);
+    defer gpa.free(pgm);
+    try r.attachInfrared(gpa, io, index, null, pgm, 0);
+    const saved = r.frames.items[index];
+    try std.testing.expectEqualStrings(original, saved.activeScan().?);
+    try std.testing.expect(saved.infrared_scan != null and saved.original_scan == null);
+    try std.testing.expect(!saved.infrared_corrected);
+    var thumb = try r.frameThumbnail(gpa, io, index);
+    defer thumb.deinit(gpa);
+    try std.testing.expectEqual(raw.pixels[0], thumb.pixels[0]);
 }

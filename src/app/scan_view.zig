@@ -33,6 +33,7 @@ const holes = @import("holes.zig");
 const labels = @import("labels.zig");
 const i18n = @import("../i18n/i18n.zig");
 const Texture = @import("../platform/texture.zig").Texture;
+const display_colour = @import("../platform/display_colour.zig");
 const scan_worker = @import("scan_worker.zig");
 const scan = scan_worker.scan;
 const Worker = scan_worker.Worker;
@@ -466,6 +467,8 @@ const Drag = union(enum) {
 
 pub const State = struct {
     worker: ?*Worker = null,
+    /// When the display's colours change, the preview is put on the GPU again in them.
+    display: display_colour.Watch = .{},
     devices: []scan.Device = &.{},
     /// The device that's open or being opened.
     device: ?usize = null,
@@ -778,37 +781,13 @@ const StoredFrame = struct { frame: usize, native_failed: bool };
 
 /// Archive failures must not leave a working frame without its crop and turns.
 fn storeFrame(r: *roll.Roll, gpa: std.mem.Allocator, io: std.Io, done: scan_worker.Scanned, turns: u2) !StoredFrame {
-    const frame = try r.addScanAt(gpa, io, done.ppm, done.dpi, done.infrared);
+    const added = try r.addScanWith(gpa, io, done.ppm, .{ .dpi = done.dpi, .infrared = done.infrared, .native = done.native });
+    const frame = added.first;
     const saved = &r.frames.items[frame];
-    var native_failed = false;
-    if (done.native_tiff) |bytes| {
-        const name = try std.fmt.allocPrint(r.arena.allocator(), "{s}.native.tiff", .{saved.scan.?});
-        const path = try std.fs.path.join(gpa, &.{ r.path, minilab.roll.scans_dir, name });
-        defer gpa.free(path);
-        if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes })) |_| {
-            saved.native_scan = name;
-            saved.capture_dpi = done.capture_dpi;
-        } else |err| {
-            std.log.warn("working scan kept, but native TIFF could not be saved: {t}", .{err});
-            native_failed = true;
-        }
-    }
-    if (done.native_infrared_tiff) |bytes| {
-        const name = try std.fmt.allocPrint(r.arena.allocator(), "{s}.native.ir.tif", .{saved.scan.?});
-        const path = try std.fs.path.join(gpa, &.{ r.path, minilab.roll.scans_dir, name });
-        defer gpa.free(path);
-        if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes })) |_| {
-            saved.native_infrared = name;
-            saved.capture_dpi = done.capture_dpi;
-        } else |err| {
-            std.log.warn("working scan kept, but native infrared TIFF could not be saved: {t}", .{err});
-            native_failed = true;
-        }
-    }
     saved.crop = done.crop;
     saved.quarter_turns = turns;
     try r.saveFrame(io, frame);
-    return .{ .frame = frame, .native_failed = native_failed };
+    return .{ .frame = frame, .native_failed = added.native_failed };
 }
 
 /// Draws the workspace. Returns a workspace to go to, when the page asks for one.
@@ -2375,7 +2354,8 @@ fn detect(state: *State, ctx: context.Context, roll_index: ?usize) void {
     }
     // The film's base is measured on the strip, now there are frames on it.
     if (state.boxes.items.len > 1) if (preview.texture) |*t| {
-        t.release(ctx.gpu);
+        // This frame may have drawn the strip already ("Detect again" sits below it).
+        ctx.library.retire(t.*);
         preview.texture = null;
         uploadPreview(state, ctx);
     };
@@ -2468,11 +2448,20 @@ fn startScan(state: *State, ctx: context.Context, roll_index: ?usize) void {
     };
     for (state.boxes.items) |box| state.queue.appendAssumeCapacity(if (box.skip) .skipped else .waiting);
     if (state.queue_roll) |p| gpa.free(p);
-    state.queue_roll = gpa.dupe(u8, ctx.library.rolls.items[r].path) catch null;
+    state.queue_roll = null;
+    state.queue_roll = gpa.dupe(u8, ctx.library.rolls.items[r].path) catch {
+        gpa.free(jobs);
+        return;
+    };
     // A strip that runs down the scanner has its frames on their side, so they get turned the way
     // the frame view shows them.
     state.queue_turns = if (preview.axis == .y) 1 else 0;
-    worker.submit(.{ .frames = jobs }) catch {
+    const own_path = gpa.dupe(u8, ctx.library.rolls.items[r].path) catch {
+        gpa.free(jobs);
+        return;
+    };
+    worker.submit(.{ .frames = .{ .jobs = jobs, .roll_path = own_path } }) catch {
+        gpa.free(own_path);
         gpa.free(jobs);
         return;
     };
@@ -2698,6 +2687,10 @@ fn axisOf(preview: minilab.image.Scan) frames.Axis {
 /// white through the mask.
 fn uploadPreview(state: *State, ctx: context.Context) void {
     const preview = if (state.preview) |*p| p else return;
+    if (state.display.changed()) if (preview.texture) |*t| {
+        ctx.library.retire(t.*);
+        preview.texture = null;
+    };
     if (preview.texture != null) return;
     const pixels = ctx.gpa.alloc([4]u8, preview.scan.pixels.len) catch return;
     defer ctx.gpa.free(pixels);
@@ -2706,7 +2699,7 @@ fn uploadPreview(state: *State, ctx: context.Context) void {
     const measured = film orelse preview.scan;
     const gain = minilab.light_table.gainForScan(measured);
     minilab.light_table.toScreen(preview.scan.pixels, gain, pixels);
-    preview.texture = Texture.upload(ctx.gpu, @intCast(preview.scan.width), @intCast(preview.scan.height), pixels) catch null;
+    preview.texture = Texture.upload(ctx.gpu, @intCast(preview.scan.width), @intCast(preview.scan.height), pixels, .srgb) catch null;
     preview.base_colour = if (minilab.light_table.baseOfScan(measured)) |base| colour: {
         var raw: [1][3]u16 = undefined;
         for (&raw[0], base) |*r, b| r.* = @intFromFloat(@round(b * image.full_scale));
@@ -2811,8 +2804,6 @@ fn titleAt(list: *c.ImDrawList, x: f32, y: f32, title: [:0]const u8, detail: ?[:
     return height;
 }
 
-/// Draws a row of choices that wraps at `width`, or with `fill`, a single row whose choices share
-/// the width. Moves `y` past it and returns the choice that was clicked.
 /// `pills` for every value of enum `T`, in order, labelled by `labels_`. Returns the value clicked.
 fn pillsOf(comptime T: type, chosen: T, labels_: *const [std.enums.values(T).len][:0]const u8, x: f32, y: *f32, width: f32) ?T {
     const choices = std.enums.values(T);
@@ -2827,6 +2818,8 @@ fn labelsOf(comptime T: type, comptime labelOf: fn (T) [:0]const u8) [std.enums.
     return out;
 }
 
+/// Draws a row of choices that wraps at `width`. Moves `y` past it and returns the choice that
+/// was clicked.
 fn pills(labels_: []const [:0]const u8, chosen: usize, x: f32, y: *f32, width: f32) ?usize {
     var clicked: ?usize = null;
     const gap = gui.px(pill_gap);
@@ -3235,7 +3228,7 @@ test "native archive write failure still persists the working frame crop and tur
     defer gpa.free(folder);
     var r = try roll.Roll.create(gpa, io, folder, .{ .name = "Native failure" });
     defer r.close();
-    const blocked = try std.fs.path.join(gpa, &.{ r.path, roll.scans_dir, "01.tif.native.tiff" });
+    const blocked = try std.fs.path.join(gpa, &.{ r.path, roll.scans_dir, "01.native.tiff" });
     defer gpa.free(blocked);
     try std.Io.Dir.cwd().createDir(io, blocked, .default_dir);
     var picture = try image.Scan.init(gpa, 3, 3);
@@ -3244,7 +3237,9 @@ test "native archive write failure still persists the working frame crop and tur
     const ppm = try minilab.pnm.write(gpa, u16, picture);
     defer gpa.free(ppm);
     const crop: image.Area = .{ .x = 1, .y = 0, .width = 2, .height = 3 };
-    const done: scan_worker.Scanned = .{ .index = 0, .ppm = ppm, .dpi = 9600, .native_tiff = @constCast("not written"), .capture_dpi = .{ 6400, 9600 }, .crop = crop, .refined = false };
+    var archive = try roll.NativeArchive.write(gpa, io, r.path, picture, null, .{ 6400, 9600 });
+    defer archive.deinit(gpa);
+    const done: scan_worker.Scanned = .{ .index = 0, .ppm = ppm, .dpi = 9600, .native = archive, .crop = crop, .refined = false };
     const stored = try storeFrame(&r, gpa, io, done, 1);
     try std.testing.expect(stored.native_failed);
     var reopened = try roll.Roll.open(gpa, io, r.path);

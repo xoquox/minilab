@@ -28,8 +28,9 @@ pub const Metadata = struct {
     develop: ?Develop = null,
     /// Pixels per inch of film in the file, when the scan's resolution is known.
     dpi: ?f32 = null,
-    /// The colour space of the pixels, which the embedded ICC profile describes too.
-    space: icc.Space = .srgb,
+    /// The colour space of the pixels, which the embedded ICC profile describes too, or null for
+    /// pixels that aren't colours, like Log's density, which have no profile.
+    space: ?icc.Space = .srgb,
     /// The file's size in pixels.
     width: usize = 0,
     height: usize = 0,
@@ -94,7 +95,7 @@ fn writeXmp(w: *std.Io.Writer, m: Metadata) std.Io.Writer.Error!void {
     try w.writeAll("    xmlns:photoshop=\"http://ns.adobe.com/photoshop/1.0/\"\n");
     try w.writeAll("    xmlns:minilab=\"" ++ namespace ++ "\"\n");
     try w.writeAll("    xmp:CreatorTool=\"minilab\"\n");
-    try w.print("    photoshop:ICCProfile=\"{s}\"\n", .{spaceName(m.space)});
+    if (m.space) |space| try w.print("    photoshop:ICCProfile=\"{s}\"\n", .{spaceName(space)});
     if (m.width > 0) try w.print("    tiff:ImageWidth=\"{d}\"\n    tiff:ImageLength=\"{d}\"\n", .{ m.width, m.height });
     if (m.dpi) |dpi| {
         const r = rational(dpi);
@@ -184,6 +185,8 @@ fn writeDevelop(w: *std.Io.Writer, d: Develop) std.Io.Writer.Error!void {
         .shape => try w.print("    minilab:DustRemoval=\"{d:.1} {d:.1} {d:.2}\"\n", .{ s.dust.threshold, s.dust.max_size, s.dust.max_density }),
         .infrared => try w.print("    minilab:DustRemoval=\"infrared {d:.2} {d:.2}\"\n", .{ s.dust.infrared.threshold, s.dust.infrared.grow }),
     };
+    // Sharpening, only when it's on: its amount, radius in pixels and threshold in L*.
+    if (s.sharpen.on) try w.print("    minilab:Sharpening=\"{d:.2} {d:.1} {d:.1}\"\n", .{ s.sharpen.amount, s.sharpen.radius, s.sharpen.threshold });
 }
 
 fn attribute(w: *std.Io.Writer, name: []const u8, value: []const u8) std.Io.Writer.Error!void {
@@ -602,6 +605,11 @@ test "XMP escapes what the roll says and gives dates as dates" {
     const by_infrared = try xmp(gpa, dusted);
     defer gpa.free(by_infrared);
     try std.testing.expect(std.mem.indexOf(u8, by_infrared, "minilab:DustRemoval=\"infrared 0.05 0.05\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "Sharpening") == null);
+    dusted.develop.?.settings.?.sharpen.on = true;
+    const sharpened = try xmp(gpa, dusted);
+    defer gpa.free(sharpened);
+    try std.testing.expect(std.mem.indexOf(u8, sharpened, "minilab:Sharpening=\"0.50 0.9 0.5\"") != null);
 
     var vague = example;
     vague.shot = "summer";

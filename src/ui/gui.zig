@@ -141,6 +141,64 @@ pub fn paragraph(color: theme.Color, value: []const u8) void {
     c.ImGui_PopTextWrapPos();
 }
 
+/// The gap after a section heading's icon, in the design's pixels.
+const heading_icon_gap = 8;
+
+/// A section's heading that opens and closes it: its `icon` and `name`, with a chevron at the
+/// right of its line, pointing down while it's open. The whole line opens and closes it. `id`
+/// names it for ImGui.
+pub fn foldingHeading(id: [:0]const u8, icon: icons.Icon, name: []const u8, open: *bool) void {
+    const start = c.ImGui_GetCursorScreenPos();
+    const width = c.ImGui_GetContentRegionAvail().x;
+    const height = c.ImGui_GetFrameHeight();
+    if (c.ImGui_InvisibleButton(id, vec2(width, height), 0)) open.* = !open.*;
+    const lit = c.ImGui_IsItemHovered(0);
+    const ink = if (lit) theme.colors.text else theme.colors.text_secondary;
+    drawIcon(icon, vec2(start.x + px(icon_size) / 2, start.y + height / 2), ink);
+    fonts.pushSized(.semibold, fonts.small_size);
+    textIn(c.ImGui_GetWindowDrawList(), start.x + px(icon_size + heading_icon_gap), start.y, height, ink, name);
+    fonts.pop();
+    drawFold(open.*, vec2(start.x + width - px(icon_size) / 2, start.y + height / 2), lit);
+}
+
+/// A section's heading that's a check box, turning the section's work on and off, with its `icon`
+/// before it and the chevron that opens and closes it at the right. Returns true when the box
+/// was clicked.
+pub fn checkboxHeading(icon: icons.Icon, label: [:0]const u8, checked: *bool, open: *bool) bool {
+    const x = c.ImGui_GetCursorPosX();
+    c.ImGui_SetCursorPosX(x + px(icon_size + heading_icon_gap));
+    fonts.pushSized(.semibold, fonts.small_size);
+    const toggled = checkbox(label, checked);
+    fonts.pop();
+    const min = c.ImGui_GetItemRectMin();
+    const max = c.ImGui_GetItemRectMax();
+    drawIcon(icon, vec2(min.x - px(heading_icon_gap) - px(icon_size) / 2, (min.y + max.y) / 2), theme.colors.text_secondary);
+    foldButton("##fold", open, min.y, max.y - min.y);
+    return toggled;
+}
+
+/// The chevron that opens and closes a section, on its own, for a heading that's something else,
+/// like a check box: at the right of the line that runs from `top` (on screen) and is `height`
+/// high. The cursor goes back to where it was.
+pub fn foldButton(id: [:0]const u8, open: *bool, top: f32, height: f32) void {
+    const was = c.ImGui_GetCursorScreenPos();
+    defer c.ImGui_SetCursorScreenPos(was);
+    const side = c.ImGui_GetFrameHeight();
+    const right = was.x + c.ImGui_GetContentRegionAvail().x;
+    c.ImGui_SetCursorScreenPos(vec2(right - side, top + (height - side) / 2));
+    if (c.ImGui_InvisibleButton(id, vec2(side, side), 0)) open.* = !open.*;
+    drawFold(open.*, vec2(right - px(icon_size) / 2, top + height / 2), c.ImGui_IsItemHovered(0));
+}
+
+/// The room `foldButton` takes at the right of a line, for what goes before it.
+pub fn foldSpace() f32 {
+    return c.ImGui_GetFrameHeight() + px(label_gap);
+}
+
+fn drawFold(open: bool, centre: Vec2, lit: bool) void {
+    drawIcon(if (open) .chevron_down else .chevron_right, centre, if (lit) theme.colors.text else theme.colors.text_tertiary);
+}
+
 /// A section heading, as in the design: 12 pixels, semibold, in the secondary colour. The design
 /// writes headings in capitals, and so do the callers.
 pub fn heading(value: []const u8) void {
@@ -391,8 +449,6 @@ pub fn iconButton(id: [:0]const u8, kind: Kind, icon: icons.Icon) bool {
 /// The size of an icon on a button, in the design's pixels.
 pub const icon_size = 16;
 
-/// Draws `icon` at the size buttons use, centred on `centre`, faded with the item when it's
-/// disabled: ImGui fades disabled items through the style's alpha, which a draw list doesn't use.
 /// The spool over an empty page, in the design's pixels: its size and the gap under it.
 const spool_size = 32;
 const spool_gap = 12;
@@ -418,6 +474,8 @@ pub fn filterIcon(height: f32) void {
     c.ImGui_SetCursorScreenPos(vec2(at.x + px(filter_icon_space), at.y));
 }
 
+/// Draws `icon` at the size buttons use, centred on `centre`, faded with the item when it's
+/// disabled: ImGui fades disabled items through the style's alpha, which a draw list doesn't use.
 pub fn drawIcon(icon: icons.Icon, centre: Vec2, colour: theme.Color) void {
     icons.draw(c.ImGui_GetWindowDrawList(), icon, centre, px(icon_size), theme.withAlpha(colour, colour.w * c.ImGui_GetStyle().*.Alpha));
 }
@@ -490,8 +548,6 @@ pub const reset_space = reset_size + 6;
 /// The size of the reset button's icon.
 const reset_icon_size = 12;
 
-/// Starts a row of a settings grid: draws `label` in the label column, then moves the cursor to
-/// where the control goes.
 /// The gap after a warning's icon, in the design's pixels.
 const warning_gap = 6;
 
@@ -505,6 +561,8 @@ pub fn warning(message: [:0]const u8) void {
     textColored(theme.colors.accent, message);
 }
 
+/// Starts a row of a settings grid: draws `label` in the label column, then moves the cursor to
+/// where the control goes.
 pub fn rowLabel(label: []const u8) void {
     const x = c.ImGui_GetCursorPosX();
     c.ImGui_AlignTextToFramePadding();

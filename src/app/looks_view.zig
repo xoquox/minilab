@@ -17,6 +17,7 @@ const shortcuts = @import("shortcuts.zig");
 const labels = @import("labels.zig");
 const i18n = @import("../i18n/i18n.zig");
 const Texture = @import("../platform/texture.zig").Texture;
+const display_colour = @import("../platform/display_colour.zig");
 const Library = @import("library.zig").Library;
 const bundled = minilab.bundled_looks;
 const looks = minilab.looks;
@@ -412,7 +413,7 @@ fn renderPreview(ctx: context.Context, small: minilab.image.Scan, settings: mini
     const rgba = try gpa.alloc([4]u8, linear.pixels.len);
     defer gpa.free(rgba);
     minilab.encode.toRgba8(linear, rgba);
-    return .upload(ctx.gpu, @intCast(small.width), @intCast(small.height), rgba);
+    return .upload(ctx.gpu, @intCast(small.width), @intCast(small.height), rgba, .srgb);
 }
 
 const file_dialog = @import("../platform/file_dialog.zig");
@@ -440,6 +441,8 @@ const Running = struct {
 
 pub const State = struct {
     loaded: bool = false,
+    /// When the display's colours change, the previews and figures are made again in them.
+    display: display_colour.Watch = .{},
     own: std.ArrayList(Own) = .empty,
     /// The LUTs imported into the library's Looks folder.
     imported: std.ArrayList(minilab.look.Id) = .empty,
@@ -787,7 +790,6 @@ pub const State = struct {
         state.start(ctx, .{ .fit = .{ .prepared = prepared, .alignments = alignments, .held_out = held_out, .options = own.options } }, look, job_pairs);
     }
 
-    /// Makes a new look, "Look N", with no pairs yet, and selects it.
     /// Adds an empty look called `name` to the list, with its folder in the library's Looks.
     fn makeLook(state: *State, ctx: context.Context, name: []const u8) !*Own {
         const root = try looks.saved.folderOf(ctx.gpa, ctx.library.path);
@@ -800,6 +802,7 @@ pub const State = struct {
         return &state.own.items[state.own.items.len - 1];
     }
 
+    /// Makes a new look, "Look N", with no pairs yet, and selects it.
     fn newLook(state: *State, ctx: context.Context) void {
         var number: usize = state.own.items.len + 1;
         const name = while (true) : (number += 1) {
@@ -940,8 +943,8 @@ fn makeFigures(state: *State, ctx: context.Context, own: *const Own, prepared: *
     defer v.deinit(gpa);
     const w: u32 = @intCast(v.width);
     const h: u32 = @intCast(v.height);
-    state.figures.neutral = try .upload(ctx.gpu, w, h, v.neutral);
-    state.figures.reference = try .upload(ctx.gpu, w, h, v.reference);
+    state.figures.neutral = try .upload(ctx.gpu, w, h, v.neutral, .srgb);
+    state.figures.reference = try .upload(ctx.gpu, w, h, v.reference, .srgb);
     const result = own.result orelse return;
     if (alignment == null) return;
     const errors = try gpa.alloc(f32, v.width * v.height);
@@ -952,7 +955,7 @@ fn makeFigures(state: *State, ctx: context.Context, own: *const Own, prepared: *
     const colours = try gpa.alloc([4]u8, errors.len);
     defer gpa.free(colours);
     for (colours, errors, v.reference) |*out, e, r| out.* = if (r[3] == 0) .{ 0, 0, 0, 0 } else ramp(e);
-    state.figures.difference = try .upload(ctx.gpu, w, h, colours);
+    state.figures.difference = try .upload(ctx.gpu, w, h, colours, .srgb);
     // Only count where the reference covers our frame. Elsewhere there's nothing to compare.
     var covered: usize = 0;
     for (errors, v.reference) |e, r| if (r[3] != 0) {
@@ -1038,6 +1041,10 @@ fn placementOf(r: *const minilab.roll.Roll, index: usize) draft.Placement {
 /// Draws the workspace. Returns a workspace to go to, when the page asks for one.
 pub fn draw(state: *State, ctx: context.Context) ?context.Workspace {
     if (!state.loaded) state.load(ctx);
+    if (state.display.changed()) {
+        state.previews.release(ctx.gpa, ctx.gpu);
+        state.figures.release(ctx.gpu);
+    }
     state.pump(ctx);
     state.handle(ctx.keys);
     if (state.current()) |own| {

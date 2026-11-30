@@ -489,9 +489,11 @@ fn drawStrip(library: *Library, gpa: std.mem.Allocator, r: *roll.Roll, index: us
     const more_width = gui.px(2 * more_padding) + c.ImGui_CalcTextSize(gui.say(i18n.t.rolls.more_frames, .{"00"})).x;
     // Each frame takes its width and the gap after it; sheets each have their own border.
     const step = width + if (sheets) 2 * leader + gap else gap;
-    const room = right - strip_x + gap - if (sheets) 0 else 2 * leader;
+    // Never less than nothing, in a window too narrow for the strip: a negative count can't be a
+    // `usize`.
+    const room = @max(0, right - strip_x + gap - if (sheets) 0 else 2 * leader);
     var fit = @max(1, @as(usize, @intFromFloat(@floor(room / step))));
-    if (fit < total) fit = @max(1, @as(usize, @intFromFloat(@floor((room - more_width - gui.px(thumb_gap)) / step))));
+    if (fit < total) fit = @max(1, @as(usize, @intFromFloat(@floor(@max(0, room - more_width - gui.px(thumb_gap)) / step))));
     const shown = @min(total, fit);
     const strip_end = strip_x + @as(f32, @floatFromInt(shown)) * step - gap + if (sheets) 0 else 2 * leader;
     const film_ink = theme.imU32(theme.film);
@@ -610,7 +612,7 @@ fn drawForm(state: *State, library: *Library, gpa: std.mem.Allocator, io: std.Io
     // The button sits at the bottom of the panel.
     const bottom = c.ImGui_GetWindowHeight() - gui.px(form_padding + create_height);
     if (c.ImGui_GetCursorPosY() < bottom) c.ImGui_SetCursorPosY(bottom);
-    const name = std.mem.trim(u8, std.mem.sliceTo(&form.name, 0), " \t\r\n");
+    const name = std.mem.trim(u8, std.mem.sliceTo(&form.name, 0), roll.field_whitespace);
     c.ImGui_BeginDisabled(name.len == 0 or choices.len == 0);
     defer c.ImGui_EndDisabled();
     if (!gui.buttonOf(.primary, switch (form.input) {
@@ -656,7 +658,7 @@ fn drawFlatField(state: *State, gpa: std.mem.Allocator, io: std.Io) void {
 /// Returns it once it's in the library, or null if it can't be made; the form then says why.
 fn createRoll(state: *State, library: *Library, gpa: std.mem.Allocator, io: std.Io, stock_names: []const []const u8, choices: []const formats.Standard) ?Created {
     const form = &state.form;
-    const name = std.mem.trim(u8, std.mem.sliceTo(&form.name, 0), " \t\r\n");
+    const name = std.mem.trim(u8, std.mem.sliceTo(&form.name, 0), roll.field_whitespace);
     if (library.nameUsed(name, null)) {
         form.problem = i18n.t.rolls.name_used;
         return null;
@@ -717,7 +719,7 @@ fn fillCopyright(form: *Form, library: *const Library) void {
 fn drawDetails(state: *State, library: *Library, gpa: std.mem.Allocator, io: std.Io, path: []const u8) void {
     const index = library.find(path) orelse return state.closePanel(gpa);
     const r = &library.rolls.items[index];
-    drawPanelTitle(state, gpa, r.info.name);
+    drawPanelTitle(state, gpa, i18n.t.rolls.edit_details);
     c.ImGui_PushStyleVarImVec2(c.ImGuiStyleVar_ItemSpacing, gui.vec2(gui.px(form_spacing), gui.px(form_spacing)));
     defer c.ImGui_PopStyleVar();
     drawName(&state.name, library, io, index);
@@ -727,6 +729,7 @@ fn drawDetails(state: *State, library: *Library, gpa: std.mem.Allocator, io: std
     }
 }
 
+/// Edits the roll's name, saving on Enter or focus loss and keeping failed edits visible.
 fn drawName(editor: *NameEditor, library: *Library, io: std.Io, index: usize) void {
     const r = &library.rolls.items[index];
     const fits = r.info.name.len <= editor.text.len;

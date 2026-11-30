@@ -139,10 +139,23 @@ pub const DeviceList = struct {
 /// Standard resolutions, for scanners that give a range instead of a list.
 pub const standard_resolutions = [_]u32{ 75, 100, 150, 200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800, 6400, 9600 };
 
-/// Appends the standard resolutions that fall in a scanner's range to `resolutions`. The range
-/// goes from `low` to `high` in steps of `step`, and a step of 0 allows any value in it.
 /// No scanner comes near this many pixels per inch. A driver that reports more is wrong.
 const max_dpi = 100_000;
+
+/// `value` rounded to a `T`, or the nearest a `T` goes when it's out of its range, and 0 when it
+/// isn't a number. Option values from a settings file go through it on their way to a driver: one
+/// edited by hand can hold anything, and casting it as it is could crash the app.
+pub fn wholeOf(comptime T: type, value: f64) T {
+    if (std.math.isNan(value)) return 0;
+    return @intFromFloat(std.math.clamp(@round(value), @as(f64, std.math.minInt(T)), @as(f64, std.math.maxInt(T))));
+}
+
+test "a number out of an integer's range becomes the nearest it has" {
+    try std.testing.expectEqual(@as(i32, 3), wholeOf(i32, 2.6));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), wholeOf(i32, 1e12));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), wholeOf(i32, -std.math.inf(f64)));
+    try std.testing.expectEqual(@as(i32, 0), wholeOf(i32, std.math.nan(f64)));
+}
 
 /// A resolution a driver reports, as a whole number, or null when it isn't one a scanner could
 /// have: not a number, below 1, or absurdly high. Casting it as it is could crash the app.
@@ -159,6 +172,8 @@ pub fn upToNative(sorted: []const u32, optical: f64) []const u32 {
     return if (n == 0) sorted else sorted[0..n];
 }
 
+/// Appends the standard resolutions that fall in a scanner's range to `resolutions`. The range
+/// goes from `low` to `high` in steps of `step`, and a step of 0 allows any value in it.
 pub fn appendResolutionsInRange(gpa: std.mem.Allocator, resolutions: *std.ArrayList(u32), low: f64, high: f64, step: f64) error{OutOfMemory}!void {
     for (standard_resolutions) |r| {
         const value: f64 = @floatFromInt(r);
