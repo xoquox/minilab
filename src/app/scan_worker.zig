@@ -7,9 +7,9 @@
 //! crop, and turn it into the PPM bytes the roll stores. The only thing left for the window's
 //! thread is adding the frame to the roll, since that thread owns the library of rolls.
 //!
-//! A scan always runs to the end. Cancelling skips the frames after the current one, and throws
-//! the current one away once it's been read, because interrupting the V200 mid-scan leaves it
-//! stuck.
+//! A scan always runs to the end. Cancelling a frame queue drops its current frame and skips
+//! the rest, because interrupting some scanners mid-scan leaves them stuck. Whole acquisitions
+//! instead keep the completed scan, then stop before feeding another.
 
 const std = @import("std");
 const c = @import("c");
@@ -20,6 +20,7 @@ pub const scan = minilab.scan;
 
 const image = minilab.image;
 const frames = minilab.frames;
+const captures = minilab.captures;
 
 /// Full-resolution scans are reduced to about this resolution before we look for the frame's
 /// edges again.
@@ -75,7 +76,11 @@ pub const Job = union(enum) {
     list,
     /// Open a device from the last list, and read what its transparency source can do.
     open: usize,
+    source: scan.Source,
     preview: scan.Request,
+    /// Whole acquisitions saved for review, never a sequence of frame-area rescans.
+    capture: struct { request: scan.Request, roll_path: []u8, batch: bool },
+    eject,
     /// Scan these, in order. The thread owns the slice once it's submitted.
     frames: struct {
         jobs: []FrameJob,
@@ -87,7 +92,7 @@ pub const Job = union(enum) {
     raw: scan.Owned(scan.RawSetting),
 };
 
-pub const Stage = enum { list, open, preview, scan };
+pub const Stage = enum { list, open, preview, scan, eject };
 
 pub const Event = union(enum) {
     /// The thread's list of devices. Whoever receives the event owns it now.
@@ -98,6 +103,9 @@ pub const Event = union(enum) {
     reopened: struct { devices: []scan.Device, device: usize, capabilities: scan.Capabilities },
     failed: struct { stage: Stage, err: anyerror },
     preview: Preview,
+    captured: struct { roll_path: []u8, page: captures.Page },
+    capture_done: struct { count: usize, cancelled: bool, err: ?anyerror = null },
+    ejected,
     frame_started: usize,
     /// The frame has been read, and is being checked and converted.
     frame_checking: usize,
@@ -116,6 +124,7 @@ pub const Event = union(enum) {
                 r.capabilities.deinit(gpa);
             },
             .preview => |*p| p.scan.deinit(gpa),
+            .captured => |page| gpa.free(page.roll_path),
             .frame_done => |*d| d.deinit(gpa),
             else => {},
         }
@@ -182,6 +191,7 @@ pub const Worker = struct {
     /// The device in `devices` the scanner was opened from. It stays when a failed scan closes
     /// the scanner, so the next one can open it again.
     device: ?usize = null,
+    source: ?scan.Source = null,
     /// The scanner settings' changes, which every scan gets.
     raw: ?scan.Owned(scan.RawSetting) = null,
 
@@ -233,7 +243,7 @@ pub const Worker = struct {
     pub fn submit(worker: *Worker, job: Job) !void {
         worker.mutex.lockUncancelable(worker.io);
         defer worker.mutex.unlock(worker.io);
-        if (job == .frames) worker.cancel.store(false, .release);
+        if (job == .frames or job == .capture) worker.cancel.store(false, .release);
         try worker.jobs.append(worker.gpa, job);
         worker.wake.signal(worker.io);
     }
@@ -317,9 +327,10 @@ pub const Worker = struct {
             freeJob(gpa, job);
             worker.post(.{ .failed = .{ .stage = switch (job) {
                 .list => .list,
-                .open => .open,
+                .open, .source => .open,
                 .preview => .preview,
-                .frames => .scan,
+                .frames, .capture => .scan,
+                .eject => .eject,
                 .raw => unreachable,
             }, .err = error.Unavailable } });
             return;
@@ -348,7 +359,15 @@ pub const Worker = struct {
                     return worker.post(.{ .failed = .{ .stage = .open, .err = err } });
                 };
                 worker.device = index;
+                worker.source = capabilities.source;
                 worker.post(.{ .opened = .{ .device = index, .capabilities = capabilities } });
+            },
+            .source => |source| {
+                worker.phase.store(.opening, .release);
+                const scanner = worker.connected(library) catch |err| return worker.post(.{ .failed = .{ .stage = .open, .err = err } });
+                const capabilities = scanner.capabilities(gpa, source) catch |err| return worker.post(.{ .failed = .{ .stage = .open, .err = err } });
+                worker.source = source;
+                worker.post(.{ .opened = .{ .device = worker.device.?, .capabilities = capabilities } });
             },
             .preview => |request| {
                 const scanner = worker.connected(library) catch |err| return worker.post(.{ .failed = .{ .stage = .preview, .err = err } });
@@ -362,6 +381,15 @@ pub const Worker = struct {
                     .dpi = picture.dpi,
                     .area = picture.area,
                 } });
+            },
+            .capture => |capture| {
+                defer gpa.free(capture.roll_path);
+                worker.captureQueue(library, capture.request, capture.roll_path, capture.batch);
+            },
+            .eject => {
+                const scanner = worker.connected(library) catch |err| return worker.post(.{ .failed = .{ .stage = .eject, .err = err } });
+                scanner.eject() catch |err| return worker.post(.{ .failed = .{ .stage = .eject, .err = err } });
+                worker.post(.ejected);
             },
             .frames => |queue| {
                 defer freeJob(gpa, job);
@@ -391,7 +419,7 @@ pub const Worker = struct {
         const index = sameDevice(found, old) orelse return error.NotFound;
         var scanner = try library.open(gpa, found[index]);
         errdefer scanner.close();
-        var capabilities = try filmCapabilities(gpa, &scanner);
+        var capabilities = if (worker.source) |source| try scanner.capabilities(gpa, source) else try filmCapabilities(gpa, &scanner);
         errdefer capabilities.deinit(gpa);
         const copy = try scan.cloneDevices(gpa, found);
         scan.freeDevices(gpa, worker.devices);
@@ -415,6 +443,52 @@ pub const Worker = struct {
         var with = request;
         with.raw = if (worker.raw) |r| r.items else &.{};
         return with;
+    }
+
+    fn captureQueue(worker: *Worker, library: *scan.Library, request: scan.Request, roll_path: []const u8, batch: bool) void {
+        var count: usize = 0;
+        var failure: ?anyerror = null;
+        while (!worker.cancel.load(.acquire)) {
+            const scanner = worker.connected(library) catch |err| {
+                failure = err;
+                break;
+            };
+            if (batch) {
+                if (scanner.pageLoaded()) |loaded| {
+                    if (loaded != null and !loaded.?) break;
+                } else |err| {
+                    failure = err;
+                    break;
+                }
+            }
+            worker.phase.store(.scanning, .release);
+            var picture = scanner.scan(worker.gpa, worker.withRaw(request), &worker.progress) catch |err| {
+                if (err != error.NoDocument) {
+                    failure = err;
+                    worker.closeScanner();
+                }
+                break;
+            };
+            defer picture.deinit(worker.gpa);
+            // Keep a completed acquisition even when Stop was pressed while it was being read.
+            var native = prepareWorking(worker.gpa, worker.io, &picture, roll_path) catch |err| {
+                failure = err;
+                break;
+            };
+            defer if (native) |*archive| archive.deinit(worker.gpa);
+            const page = captures.keepWithNative(worker.gpa, worker.io, roll_path, picture, native) catch |err| {
+                failure = err;
+                break;
+            };
+            count += 1;
+            const own_path = worker.gpa.dupe(u8, roll_path) catch {
+                failure = error.OutOfMemory;
+                break;
+            };
+            worker.post(.{ .captured = .{ .roll_path = own_path, .page = page } });
+            if (!batch) break;
+        }
+        worker.post(.{ .capture_done = .{ .count = count, .cancelled = worker.cancel.load(.acquire), .err = failure } });
     }
 
     fn scanQueue(worker: *Worker, library: *scan.Library, list: []FrameJob, roll_path: ?[]const u8) void {
@@ -458,7 +532,13 @@ pub const Worker = struct {
 /// What `scanner` can do with film, which needs the transparency source. A scanner without one
 /// falls back to its default source.
 fn filmCapabilities(gpa: std.mem.Allocator, scanner: *scan.Scanner) scan.Error!scan.Capabilities {
-    return scanner.capabilities(gpa, .transparency) catch scanner.capabilities(gpa, null);
+    return scanner.capabilities(gpa, .transparency) catch |err| switch (err) {
+        error.Unsupported => scanner.capabilities(gpa, .feeder) catch |feeder_err| switch (feeder_err) {
+            error.Unsupported => scanner.capabilities(gpa, null),
+            else => feeder_err,
+        },
+        else => err,
+    };
 }
 
 /// Where `old` is in `devices`: by its device name, or else by its driver, maker and model.
@@ -473,7 +553,7 @@ fn sameDevice(devices: []const scan.Device, old: scan.Device) ?usize {
 /// Turns a frame's scan into what the roll keeps: its PPM bytes, the crop and its infrared pass,
 /// which it takes from `picture`. If the frame was detected rather than placed by hand, the crop is
 /// found again on this scan.
-fn finish(gpa: std.mem.Allocator, io: std.Io, job: FrameJob, picture: *scan.Image, roll_path: ?[]const u8) !Scanned {
+fn prepareWorking(gpa: std.mem.Allocator, io: std.Io, picture: *scan.Image, roll_path: ?[]const u8) !?minilab.roll.NativeArchive {
     var native: ?minilab.roll.NativeArchive = null;
     errdefer if (native) |*archive| archive.deinit(gpa);
     if (picture.dpi[0] != picture.dpi[1]) {
@@ -489,6 +569,12 @@ fn finish(gpa: std.mem.Allocator, io: std.Io, job: FrameJob, picture: *scan.Imag
         }
         picture.dpi = @splat(@max(picture.dpi[0], picture.dpi[1]));
     }
+    return native;
+}
+
+fn finish(gpa: std.mem.Allocator, io: std.Io, job: FrameJob, picture: *scan.Image, roll_path: ?[]const u8) !Scanned {
+    var native = try prepareWorking(gpa, io, picture, roll_path);
+    errdefer if (native) |*archive| archive.deinit(gpa);
     const whole = picture.scan;
     const px_per_mm = [2]f32{ picture.dpi[0] / minilab.formats.mm_per_inch, picture.dpi[1] / minilab.formats.mm_per_inch };
     const planned = toPixels(job.crop, picture.area, px_per_mm, whole.width, whole.height);
@@ -597,11 +683,12 @@ fn freeJob(gpa: std.mem.Allocator, job: Job) void {
             gpa.free(queue.jobs);
             if (queue.roll_path) |path| gpa.free(path);
         },
+        .capture => |capture| gpa.free(capture.roll_path),
         .raw => |owned| {
             var dropped = owned;
             dropped.deinit();
         },
-        .list, .open, .preview => {},
+        .list, .open, .source, .preview, .eject => {},
     }
 }
 
@@ -802,4 +889,145 @@ test "rectangular infrared is spooled natively before handing over a square work
     try std.testing.expectEqual(@as(usize, 2), native.width);
     try std.testing.expectEqual(@as(usize, 3), native.height);
     try std.testing.expectEqual(@as(u16, 45000), native.pixels[4][0]);
+}
+
+test "whole acquisitions stop at an empty feeder and keep a scan completed after Stop" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    for ([_]enum { sensor, no_sensor, stop, failure }{ .sensor, .no_sensor, .stop, .failure }) |way| {
+        var r = try minilab.roll.Roll.create(gpa, io, folder, .{ .name = @tagName(way) });
+        defer r.close();
+        var worker: Worker = .{ .gpa = gpa, .io = io, .thread = undefined };
+        defer {
+            if (worker.scanner) |*scanner| scanner.close();
+            for (worker.events.items) |*event| event.deinit(gpa);
+            worker.events.deinit(gpa);
+        }
+        var fake: scan.sane.testing.Fake = undefined;
+        fake.init(.{ .source_option = false, .knows_height = false, .transport_options = way != .no_sensor, .pages = 2, .fail_after_pages = if (way == .failure) 1 else null, .stop_after_scan = if (way == .stop) &worker.cancel else null });
+        worker.scanner = .{ .sane = fake.scanner() };
+        // An already open scanner doesn't need a library. This also proves no discovery call
+        // is made between pages, which could reset a driver's transport state.
+        var library: scan.Library = undefined;
+        worker.captureQueue(&library, .{ .source = .flatbed, .dpi = 100 }, r.path, true);
+        const expected: usize = if (way == .stop or way == .failure) 1 else 2;
+        var count: usize = 0;
+        while (worker.take()) |taken| {
+            var event = taken;
+            defer event.deinit(gpa);
+            switch (event) {
+                .captured => count += 1,
+                .capture_done => |done| {
+                    try std.testing.expectEqual(expected, done.count);
+                    try std.testing.expectEqual(@as(?anyerror, if (way == .failure) error.Jammed else null), done.err);
+                    try std.testing.expectEqual(way == .stop, done.cancelled);
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+        try std.testing.expectEqual(expected, count);
+        const pages = try captures.list(gpa, io, r.path);
+        defer gpa.free(pages);
+        try std.testing.expectEqual(expected, pages.len);
+        try std.testing.expectEqual(@as(usize, 0), r.frames.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fake.cancels_while_sending);
+    }
+}
+
+test "a feeder preview consumes one acquisition without adding frames or replacing a final capture" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    var r = try minilab.roll.Roll.create(gpa, io, folder, .{ .name = "Optional preview" });
+    defer r.close();
+    var worker: Worker = .{ .gpa = gpa, .io = io, .thread = undefined };
+    defer {
+        if (worker.scanner) |*scanner| scanner.close();
+        for (worker.events.items) |*event| event.deinit(gpa);
+        worker.events.deinit(gpa);
+    }
+    var fake: scan.sane.testing.Fake = undefined;
+    fake.init(.{ .source_option = false, .knows_height = false, .infrared = .rgbi_mode, .pages = 3 });
+    worker.scanner = .{ .sane = fake.scanner() };
+    worker.library = .{ .sane = .{ .dynlib = undefined, .api = fake.api } };
+
+    worker.handle(.{ .capture = .{ .request = .{ .source = .flatbed, .dpi = 200, .infrared = true }, .roll_path = try gpa.dupe(u8, r.path), .batch = false } });
+    var captured = worker.take().?;
+    defer captured.deinit(gpa);
+    try std.testing.expect(captured == .captured);
+    try std.testing.expectEqual([2]f32{ 200, 200 }, captured.captured.page.dpi);
+    try std.testing.expect(captured.captured.page.infrared);
+    var done = worker.take().?;
+    defer done.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), done.capture_done.count);
+    try std.testing.expectEqual(@as(?anyerror, null), done.capture_done.err);
+
+    worker.handle(.{ .preview = .{ .source = .flatbed, .dpi = 100 } });
+    var preview = worker.take().?;
+    defer preview.deinit(gpa);
+    try std.testing.expect(preview == .preview);
+    try std.testing.expectEqual([2]f32{ 100, 100 }, preview.preview.dpi);
+    const pages = try captures.list(gpa, io, r.path);
+    defer gpa.free(pages);
+    try std.testing.expectEqual(@as(usize, 1), pages.len);
+    try std.testing.expectEqual([2]f32{ 200, 200 }, pages[0].dpi);
+    try std.testing.expect(pages[0].infrared);
+    try std.testing.expectEqual(@as(usize, 0), r.frames.items.len);
+    try std.testing.expectEqual(@as(usize, 2), fake.scans);
+    try std.testing.expectEqual(@as(usize, 0), fake.cancels_while_sending);
+}
+
+test "whole acquisitions preserve native grids when reviewed frames join the roll" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(folder);
+    var r = try minilab.roll.Roll.create(gpa, io, folder, .{ .name = "Combined native strip" });
+    defer r.close();
+    var worker: Worker = .{ .gpa = gpa, .io = io, .thread = undefined };
+    defer {
+        if (worker.scanner) |*scanner| scanner.close();
+        for (worker.events.items) |*event| event.deinit(gpa);
+        worker.events.deinit(gpa);
+    }
+    var fake: scan.sane.testing.Fake = undefined;
+    fake.init(.{ .source_option = false, .knows_height = false, .axes = .independent, .infrared = .rgbi_mode });
+    worker.scanner = .{ .sane = fake.scanner() };
+    var library: scan.Library = undefined;
+    worker.captureQueue(&library, .{ .source = .flatbed, .dpi = 6400, .dpi_y = 9600, .infrared = true }, r.path, false);
+    var captured = worker.take().?;
+    defer captured.deinit(gpa);
+    try std.testing.expect(captured == .captured);
+    const page = captured.captured.page;
+    try std.testing.expectEqual([2]f32{ 9600, 9600 }, page.dpi);
+    try std.testing.expectEqual([2]f32{ 6400, 9600 }, page.native_dpi.?);
+    const source = try page.path(gpa, r.path, .native_rgb);
+    defer gpa.free(source);
+    var native = try minilab.input.read(gpa, io, source);
+    defer native.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 5), native.scan.width);
+    try std.testing.expectEqual(@as(usize, 4), native.scan.height);
+    var rgb_name: [80]u8 = undefined;
+    var ir_name: [80]u8 = undefined;
+    const regions = [_]image.Area{.whole(page.width, page.height)};
+    const added = try r.addCaptured(gpa, io, try page.name(&rgb_name, ".tif"), try page.name(&ir_name, ".ir.tif"), page.width, page.height, page.dpi[0], &regions, 0, page.native_dpi);
+    const frame = r.frames.items[added.first];
+    try std.testing.expectEqualStrings("capture-000001.native.tiff", frame.native_scan.?);
+    try std.testing.expectEqualStrings("capture-000001.native.ir.tif", frame.native_infrared.?);
+    try std.testing.expectEqual([2]f32{ 6400, 9600 }, frame.capture_dpi.?);
+    try captures.discard(gpa, io, r.path, page, true);
+    try std.Io.Dir.cwd().access(io, source, .{});
+    var done = worker.take().?;
+    defer done.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), done.capture_done.count);
+    try std.testing.expectEqual(@as(?anyerror, null), done.capture_done.err);
 }

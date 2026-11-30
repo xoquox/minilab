@@ -39,6 +39,8 @@ const usage =
     \\      [--film colour|bw] [--base r,g,b] [--stock <name>]
     \\                                   develop scans from one 35mm roll together, with one film
     \\                                   base for all of them
+    \\  minilab capture <scan> --roll <roll folder> --dpi <n>
+    \\                                   keep a complete scan for frame selection in Scan
     \\  minilab scan --list              list the scanners
     \\  minilab scan <out.ppm> [--device <id or model>] [--dpi <n>] [--dpi-y <n>] [--area x,y,w,h]
     \\      [--flatbed] [--film positive|negative] [--infrared]
@@ -225,6 +227,24 @@ fn listLooks(io: std.Io) !void {
     try out.flush();
 }
 
+/// Brings an existing full scan into the same review workflow as scanner acquisition.
+fn captureFile(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
+    var flags: Args = .{ .list = args };
+    var input: ?[]const u8 = null;
+    var folder: ?[]const u8 = null;
+    var dpi: ?f32 = null;
+    while (flags.next()) |arg| {
+        if (eql(arg, "--roll")) folder = try flags.value() else if (eql(arg, "--dpi")) dpi = (try parsePositive(1, try flags.value()))[0] else if (!Args.isFlag(arg) and input == null) input = arg else return error.Usage;
+    }
+    if (input == null or folder == null or dpi == null) return error.Usage;
+    var r = try minilab.roll.Roll.open(gpa, io, folder.?);
+    defer r.close();
+    var picture = try minilab.input.readWith(gpa, io, input.?, .{ .infrared = true });
+    defer picture.deinit(gpa);
+    const page = try minilab.captures.keep(gpa, io, folder.?, .{ .scan = picture.scan, .depth = picture.depth, .dpi = .{ dpi.?, dpi.? }, .area = .{ .x = 0, .y = 0, .width = 1, .height = 1 }, .infrared = picture.infrared });
+    std.log.info("Capture {d}: {d} x {d}, ready for frame selection in {s}", .{ page.id, page.width, page.height, folder.? });
+}
+
 /// `minilab scan`: lists the scanners, or makes one scan into a 16-bit PPM. The scan is raw when
 /// the scanner has a profile.
 fn scanCommand(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
@@ -397,6 +417,12 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, args[1], "develop-roll")) {
         return developRoll(gpa, init.io, args[2..]) catch |err| switch (err) {
+            error.Usage => exitWithUsage(),
+            else => return err,
+        };
+    }
+    if (std.mem.eql(u8, args[1], "capture")) {
+        return captureFile(gpa, init.io, args[2..]) catch |err| switch (err) {
             error.Usage => exitWithUsage(),
             else => return err,
         };

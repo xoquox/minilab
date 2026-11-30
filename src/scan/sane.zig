@@ -450,6 +450,21 @@ pub const Scanner = struct {
         scanner.suspended = false;
     }
 
+    pub fn pageLoaded(scanner: *Scanner) Error!?bool {
+        const found = scanner.find("page-loaded") orelse return null;
+        if (!found.option.active() or found.option.type != .bool) return null;
+        var value: Word = 0;
+        try check(scanner.api.control_option(scanner.handle, found.index, .get_value, &value, null));
+        return value != 0;
+    }
+
+    pub fn eject(scanner: *Scanner) Error!void {
+        const found = scanner.find("eject") orelse return error.Unsupported;
+        if (!found.option.settable() or found.option.type != .button) return error.Unsupported;
+        var value: Word = 0;
+        try check(scanner.api.control_option(scanner.handle, found.index, .set_value, &value, null));
+    }
+
     pub fn close(scanner: *Scanner) void {
         if (!scanner.suspended) scanner.api.close(scanner.handle);
         if (scanner.owned_device) |*device| device.deinit(scanner.allocator);
@@ -601,7 +616,17 @@ pub const Scanner = struct {
         }
         const raw_film = if (options) |o| interface.rawSetup(o.items, &.{}).report.film else false;
 
+        const moving = scanner.isMoving(current);
+        const sensor = scanner.find("page-loaded");
+        const has_sensor = if (sensor) |f| f.option.active() and f.option.type == .bool else false;
+        const release = scanner.find("eject");
+        const can_eject = if (release) |f| f.option.settable() and f.option.type == .button else false;
         return .{
+            .transport = .{
+                .moving = moving,
+                .batch = current == .feeder or (moving and has_sensor),
+                .eject = can_eject,
+            },
             .sources = sources,
             .source = current,
             .resolutions = resolutions,
@@ -609,7 +634,7 @@ pub const Scanner = struct {
             .area = scanner.fullArea(),
             .deep = deep,
             .film_setting = scanner.hasFilmSetting() or raw_film,
-            .infrared = scanner.infraredWay() != null or (current == .transparency and scanner.sdkAvailable()),
+            .infrared = scanner.safeInfraredWay(current) != null or (current == .transparency and scanner.sdkAvailable()),
             .sdk_infrared = current == .transparency and scanner.sdkAvailable(),
             .profile = scanner.profile,
             .options = options,
@@ -862,6 +887,21 @@ pub const Scanner = struct {
         _ = try scanner.setNumber("br-y", area.bottom());
     }
 
+    fn isMoving(scanner: *Scanner, source: interface.Source) bool {
+        var parameters: Parameters = undefined;
+        return source == .feeder or (scanner.api.get_parameters(scanner.handle, &parameters) == .good and parameters.lines < 0);
+    }
+
+    fn safeInfraredWay(scanner: *Scanner, source: interface.Source) ?InfraredWay {
+        const way = scanner.infraredWay() orelse return null;
+        // A separate start after a completed acquisition can feed the next film. Only IR
+        // delivered with the colour acquisition is safe on a moving-film source.
+        return switch (way) {
+            .mode, .source => if (scanner.isMoving(source)) null else way,
+            .rgbi, .toggle => way,
+        };
+    }
+
     /// How the scanner offers an infrared pass, if it does. SANE has no standard for it yet, so
     /// drivers do it one of these ways, found by their options rather than by their names, so any
     /// driver that offers it in one of them works. docs/infrared.md lists the ones known.
@@ -915,7 +955,7 @@ pub const Scanner = struct {
         try scanner.ensureOpen(gpa);
         progress.reset();
         try scanner.prepare(gpa, request);
-        const way: ?InfraredWay = if (request.infrared) scanner.infraredWay() else null;
+        const way: ?InfraredWay = if (request.infrared) scanner.safeInfraredWay(request.source) else null;
         // A switch stays where the last scan left it, and a scan with no infrared asked for is
         // read as colour only, so it goes off again. `prepare` has already set the mode.
         if (way == null) try scanner.switchInfraredOff();
@@ -1380,6 +1420,8 @@ test "SANE's test backend scans, where libsane is installed" {
     try std.testing.expectEqual(picture.scan.width * picture.scan.height, picture.scan.pixels.len);
     try std.testing.expectEqual(@as(u32, @intCast(picture.scan.height)), progress.lines.load(.acquire));
 }
+
+pub const testing = if (@import("builtin").is_test) @import("sane_fake.zig") else struct {};
 
 test {
     // A scanner made up for the tests, and the scans it's put through.

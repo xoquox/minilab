@@ -252,8 +252,19 @@ pub const Area = struct {
     }
 };
 
+/// Transport features reported by the driver, independent of a device's model.
+pub const Transport = struct {
+    /// Reading advances the medium, or the driver cannot know its height beforehand.
+    moving: bool = false,
+    /// Another whole image can be requested until the feeder reports empty.
+    batch: bool = false,
+    /// The driver exposes a command to release the medium.
+    eject: bool = false,
+};
+
 /// What one of a scanner's sources can do.
 pub const Capabilities = struct {
+    transport: Transport = .{},
     /// Every source the scanner has.
     sources: std.EnumSet(Source),
     /// The source that the rest of these fields describe.
@@ -840,6 +851,21 @@ pub const Scanner = union(Kind) {
     pub fn scan(scanner: *Scanner, gpa: std.mem.Allocator, request: Request, progress: *Progress) Error!Image {
         return switch (scanner.*) {
             inline else => |*s| s.scan(gpa, request, progress),
+        };
+    }
+
+    /// Whether the input sensor sees another image, or null if the driver has no sensor.
+    pub fn pageLoaded(scanner: *Scanner) Error!?bool {
+        return switch (scanner.*) {
+            .sane => |*s| s.pageLoaded(),
+            .twain => null,
+        };
+    }
+
+    pub fn eject(scanner: *Scanner) Error!void {
+        return switch (scanner.*) {
+            .sane => |*s| s.eject(),
+            .twain => error.Unsupported,
         };
     }
 
