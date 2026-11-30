@@ -36,6 +36,8 @@ const Texture = @import("../platform/texture.zig").Texture;
 const display_colour = @import("../platform/display_colour.zig");
 const scan_worker = @import("scan_worker.zig");
 const scan = scan_worker.scan;
+const captures = minilab.captures;
+const ScannerType = enum { flatbed, feed_through };
 const Worker = scan_worker.Worker;
 
 const image = minilab.image;
@@ -467,6 +469,13 @@ const Drag = union(enum) {
 
 pub const State = struct {
     worker: ?*Worker = null,
+    scanner_type: ScannerType = .flatbed,
+    scanner_type_chosen: bool = false,
+    capture_all: bool = false,
+    capture_running: bool = false,
+    capture_pages: []captures.Page = &.{},
+    capture_id: ?u32 = null,
+    discard_capture: bool = false,
     /// When the display's colours change, the preview is put on the GPU again in them.
     display: display_colour.Watch = .{},
     devices: []scan.Device = &.{},
@@ -521,6 +530,7 @@ pub const State = struct {
         scan.freeDevices(gpa, state.devices);
         if (state.capabilities) |*caps| caps.deinit(gpa);
         if (state.preview) |*p| p.deinit(gpa, gpu);
+        gpa.free(state.capture_pages);
         state.boxes.deinit(gpa);
         state.queue.deinit(gpa);
         if (state.roll_path) |p| gpa.free(p);
@@ -650,6 +660,7 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
             if (state.capabilities) |*caps| caps.deinit(gpa);
             state.capabilities = opened.capabilities;
             state.device = opened.device;
+            if (!state.scanner_type_chosen) setScannerType(state, ctx, if (opened.capabilities.transport.moving) .feed_through else .flatbed);
             state.problem = null;
             state.dpi = chooseDpi(opened.capabilities, state.dpi, ctx.preferences.values.scan_dpi);
             sendRaw(state, ctx);
@@ -669,15 +680,19 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
         .failed => |failed| {
             std.log.err("scanner {t}: {t}", .{ failed.stage, failed.err });
             // Without drivers, the scanner panel already says what to install.
+            if (state.capture_running) {
+                state.capture_running = false;
+                state.scanning = false;
+            }
             if (failed.err == error.Unavailable) return;
             const problem: Problem = switch (failed.stage) {
                 .list => .list,
                 .open => .open,
                 .preview => .preview,
-                .scan => .scan,
+                .scan, .eject => .scan,
             };
             state.problem = problem;
-            ctx.notice.set("{s}", .{problem.text()});
+            ctx.notice.set("{s}: {s}", .{ problem.text(), errorText(failed.err) });
             if (failed.stage == .open) state.device = null;
         },
         .preview => |*picture| {
@@ -686,9 +701,41 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
                 state.preview_for = null;
             };
             const for_open = if (state.preview_for) |p| state.roll_path != null and std.mem.eql(u8, p, state.roll_path.?) else true;
-            if (for_open) setPreview(state, ctx, picture.*) else keepPreview(ctx, state.preview_for.?, picture.*);
+            if (for_open) {
+                if (state.scanner_type == .feed_through) {
+                    if (state.boxes_dirty) savePreviewSettings(state, ctx);
+                    clearPreview(state, ctx);
+                    state.capture_id = null;
+                }
+                setPreview(state, ctx, picture.*);
+            } else keepPreview(ctx, state.preview_for.?, picture.*);
             return;
         },
+        .captured => |captured| {
+            // Record the scanner at acquisition, not later when reviewing a saved strip with
+            // another device connected. File imports leave this metadata for the user to fill.
+            if (ctx.library.find(captured.roll_path)) |index| {
+                const r = &ctx.library.rolls.items[index];
+                if (r.info.scanner == null) if (state.openDevice()) |device| {
+                    r.info.scanner = r.arena.allocator().dupe(u8, scannerName(device)) catch null;
+                    r.saveInfo(ctx.io) catch |err| std.log.err("can't save capture scanner: {t}", .{err});
+                };
+            }
+            if (state.roll_path != null and std.mem.eql(u8, state.roll_path.?, captured.roll_path)) {
+                reloadCaptures(state, ctx) catch |err| std.log.err("can't list captures: {t}", .{err});
+                showCapture(state, ctx, captured.page.id) catch |err| std.log.err("can't show capture: {t}", .{err});
+            }
+        },
+        .capture_done => |done| {
+            state.capture_running = false;
+            state.scanning = false;
+            if (done.err) |err| {
+                ctx.notice.set("{s}: {s}", .{ i18n.t.scan.capture_failed, errorText(err) });
+            } else if (done.count == 0 and !done.cancelled) {
+                ctx.notice.set("{s}", .{i18n.t.scan.feeder_empty});
+            } else ctx.notice.set("{s}", .{gui.say(i18n.t.scan.captured_count, .{done.count})});
+        },
+        .ejected => ctx.notice.set("{s}", .{i18n.t.scan.ejected}),
         .frame_started => |index| if (queueItem(state, index)) |item| {
             item.* = .{ .scanning = c.SDL_GetTicks() };
         },
@@ -786,18 +833,24 @@ pub fn draw(state: *State, ctx: context.Context) ?context.Workspace {
     c.ImGui_SetCursorScreenPos(top);
     c.ImGui_PushStyleColorImVec4(c.ImGuiCol_ChildBg, theme.colors.panel);
     _ = c.ImGui_BeginChild("scanner", gui.vec2(left, available.y), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse);
+    _ = c.ImGui_BeginChild("scanner controls", gui.vec2(0, 0), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_None);
     drawScanner(state, ctx, roll_index);
+    c.ImGui_EndChild();
     gui.edge(.right);
     c.ImGui_EndChild();
     c.ImGui_PopStyleColor();
 
     c.ImGui_SetCursorScreenPos(gui.vec2(top.x + left, top.y));
     c.ImGui_PushStyleColorImVec4(c.ImGuiCol_ChildBg, theme.colors.viewer);
-    _ = c.ImGui_BeginChild("strip", gui.vec2(available.x - left - right, available.y), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse);
+    _ = c.ImGui_BeginChild("strip", gui.vec2(available.x - left - right, available.y), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_HorizontalScrollbar);
     const on_viewer = theme.beginViewer();
     if (roll_index == null) {
         if (drawNoRoll()) next = .rolls;
-    } else drawMain(state, ctx, roll_index.?);
+    } else {
+        c.ImGui_BeginDisabled(if (currentCapture(state)) |page| page.assigned else false);
+        drawMain(state, ctx, roll_index.?);
+        c.ImGui_EndDisabled();
+    }
     theme.endViewer(on_viewer);
     c.ImGui_EndChild();
     c.ImGui_PopStyleColor();
@@ -805,7 +858,9 @@ pub fn draw(state: *State, ctx: context.Context) ?context.Workspace {
     c.ImGui_SetCursorScreenPos(gui.vec2(top.x + available.x - right, top.y));
     c.ImGui_PushStyleColorImVec4(c.ImGuiCol_ChildBg, theme.colors.panel);
     _ = c.ImGui_BeginChild("queue", gui.vec2(right, available.y), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse);
-    if (drawQueue(state, ctx)) |w| next = w;
+    if (state.scanner_type == .feed_through) {
+        if (drawCaptures(state, ctx)) |w| next = w;
+    } else if (drawQueue(state, ctx)) |w| next = w;
     gui.edge(.left);
     c.ImGui_EndChild();
     c.ImGui_PopStyleColor();
@@ -827,6 +882,14 @@ fn followRoll(state: *State, ctx: context.Context, roll_index: ?usize) void {
     const r = roll_index orelse return;
     state.roll_path = ctx.gpa.dupe(u8, path.?) catch return;
     state.film = .of(ctx.library.rolls.items[r].info.kind);
+    state.capture_id = null;
+    state.discard_capture = false;
+    reloadCaptures(state, ctx) catch |err| std.log.err("can't list captures: {t}", .{err});
+    if (!state.scanner_type_chosen and state.capture_pages.len > 0) state.scanner_type = .feed_through;
+    if (state.scanner_type == .feed_through) {
+        if (state.capture_pages.len > 0) showCapture(state, ctx, state.capture_pages[state.capture_pages.len - 1].id) catch {};
+        return;
+    }
     loadPreview(state, ctx, r) catch |err| switch (err) {
         error.FileNotFound => {},
         else => std.log.warn("can't load the roll's preview: {t}", .{err}),
@@ -856,7 +919,7 @@ fn handleKeys(state: *State, ctx: context.Context) void {
 // The scanner panel.
 
 fn drawScanner(state: *State, ctx: context.Context, roll_index: ?usize) void {
-    const origin = c.ImGui_GetWindowPos();
+    const origin = c.ImGui_GetCursorScreenPos();
     const size = c.ImGui_GetWindowSize();
     const worker = state.worker;
     const phase: scan_worker.Phase = if (worker) |w| w.phase.load(.acquire) else .loading;
@@ -876,14 +939,17 @@ fn drawScanner(state: *State, ctx: context.Context, roll_index: ?usize) void {
     };
     var y = origin.y + gui.px(panel_padding);
     y += gui.headingAt(panel.list, panel.x, y, i18n.t.scan.scanner_heading) + gui.px(scanner_gap);
+    y = drawScannerType(state, panel, y);
     y = drawDevice(state, panel, y);
     y = drawSetup(state, panel, y);
+    y = drawSource(state, panel, y);
     y = drawFilmChoice(state, panel, y);
     y = drawResolution(state, panel, y);
     y = drawInfrared(state, panel, y);
-    y = drawMargin(state, panel, y);
+    if (state.scanner_type == .flatbed) y = drawMargin(state, panel, y);
     y = drawFit(state, panel, y);
     drawActions(state, panel, y, origin.y + size.y - gui.px(panel_padding));
+    c.ImGui_Dummy(gui.vec2(0, gui.px(panel_padding)));
 }
 
 /// What the scanner panel's sections share: where they draw, and the scan thread's state.
@@ -1062,6 +1128,7 @@ fn drawFit(state: *State, panel: ScannerPanel, top: f32) f32 {
 /// Draws Preview, Detect frames and Scan at the bottom of the panel, which is at `bottom`, but no
 /// higher than `y`.
 fn drawActions(state: *State, panel: ScannerPanel, y: f32, bottom: f32) void {
+    if (state.scanner_type == .feed_through) return drawCaptureActions(state, panel, y, bottom);
     const ctx = panel.ctx;
     const scan_y = @max(bottom - gui.px(scan_button_height), y + gui.px(scanner_gap + action_height + action_gap));
     const actions_y = scan_y - gui.px(action_gap + action_height);
@@ -1522,7 +1589,7 @@ fn drawNoRoll() bool {
 }
 
 fn drawMain(state: *State, ctx: context.Context, roll_index: usize) void {
-    const origin = c.ImGui_GetWindowPos();
+    const origin = c.ImGui_GetCursorScreenPos();
     const size = c.ImGui_GetWindowSize();
     const list = c.ImGui_GetWindowDrawList();
     const x = origin.x + gui.px(main_padding_x);
@@ -1530,8 +1597,14 @@ fn drawMain(state: *State, ctx: context.Context, roll_index: usize) void {
     const height = size.y - gui.px(2 * main_padding_y);
     const strip_width = drawPreviewColumn(state, list, x, y, height, ctx.library.rolls.items[roll_index].info, ctx.preferences.values.preview_dpi);
     const section_x = x + strip_width + gui.px(main_gap);
-    const section_width = origin.x + size.x - gui.px(main_padding_x) - section_x;
+    // A narrow tiled window must still leave room for the frame tools. The viewer scrolls
+    // horizontally rather than giving the editor a zero or negative width.
+    const minimum_frame_width = 320;
+    const section_width = @max(gui.px(minimum_frame_width), origin.x + size.x - gui.px(main_padding_x) - section_x);
     drawFrameSection(state, ctx, roll_index, list, section_x, y, section_width);
+    const end = c.ImGui_GetCursorScreenPos();
+    c.ImGui_SetCursorScreenPos(gui.vec2(section_x + section_width + gui.px(main_padding_x), end.y));
+    c.ImGui_Dummy(gui.vec2(0, gui.px(main_padding_y)));
 }
 
 /// Draws the preview with the frames on it. Returns the column's width.
@@ -1540,7 +1613,7 @@ fn drawPreviewColumn(state: *State, list: *c.ImDrawList, x: f32, top: f32, heigh
     const film = format.size;
     var y = top;
     const dpi_shown: u32 = if (state.preview) |p| @intFromFloat(@round(p.dpi[0])) else if (state.capabilities) |caps| caps.resolutionFrom(preview_dpi) orelse preview_dpi else preview_dpi;
-    const label = gui.say(i18n.t.scan.preview_dpi, .{dpi_shown});
+    const label = if (currentCapture(state)) |page| gui.say(i18n.t.scan.capture_resolution, .{ page.id, page.dpi[0] }) else gui.say(i18n.t.scan.preview_dpi, .{dpi_shown});
     y += gui.lineAt(list, x, y, theme.colors.text_secondary, label) + gui.px(preview_gap);
 
     // The film area scaled to fill the column's height, with its width following.
@@ -1820,8 +1893,8 @@ fn drawFrameSection(state: *State, ctx: context.Context, roll_index: usize, list
     const info = ctx.library.rolls.items[roll_index].info;
     const format = info.format.format();
     const preview = if (state.preview) |*p| p else {
-        y += titleAt(list, x, y, i18n.t.scan.no_preview_yet, null) + gui.px(section_gap);
-        _ = gui.paragraphAt(list, x, y, @min(width, gui.px(note_max_width)), theme.colors.text_secondary, i18n.t.scan.no_preview);
+        y += titleAt(list, x, y, if (state.scanner_type == .feed_through) i18n.t.scan.capture_none else i18n.t.scan.no_preview_yet, null) + gui.px(section_gap);
+        _ = gui.paragraphAt(list, x, y, @min(width, gui.px(note_max_width)), theme.colors.text_secondary, if (state.scanner_type == .feed_through) i18n.t.scan.capture_help else i18n.t.scan.no_preview);
         return;
     };
     const index = state.selected orelse {
@@ -1848,7 +1921,7 @@ fn drawFrameSection(state: *State, ctx: context.Context, roll_index: usize, list
     c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
     c.ImGui_BeginDisabled(state.scanning);
     var scanned = !box.skip;
-    if (gui.checkboxWith(i18n.t.scan.scan_this_frame, &scanned, .{ .gap = checkbox_gap, .height = gui.lineHeight(), .label_color = theme.colors.text })) {
+    if (gui.checkboxWith(if (state.scanner_type == .feed_through) i18n.t.scan.include_frame else i18n.t.scan.scan_this_frame, &scanned, .{ .gap = checkbox_gap, .height = gui.lineHeight(), .label_color = theme.colors.text })) {
         box.skip = !scanned;
         state.boxes_dirty = true;
     }
@@ -1888,9 +1961,11 @@ fn drawShapeControls(state: *State, box: *Box, preview: *const Preview, format: 
     if (sliderRowAt(x, &y, width, "inset", i18n.t.scan.inset, &box.inset, 0, max_inset, "{d:.1}%", 0, i18n.t.scan.inset_help)) {
         markEdited(state, box);
     }
-    y += gui.px(slider_gap);
-    if (sliderRowAt(x, &y, width, "rotation", i18n.t.scan.rotation, &box.rotation, -max_rotation, max_rotation, "{d:.1}°", box.detected_rotation, i18n.t.scan.rotation_help)) {
-        markEdited(state, box);
+    if (state.scanner_type == .flatbed) {
+        y += gui.px(slider_gap);
+        if (sliderRowAt(x, &y, width, "rotation", i18n.t.scan.rotation, &box.rotation, -max_rotation, max_rotation, "{d:.1}°", box.detected_rotation, i18n.t.scan.rotation_help)) {
+            markEdited(state, box);
+        }
     }
     if (box.shape == .custom) {
         y += gui.px(slider_gap);
@@ -2553,6 +2628,7 @@ fn errorText(e: anyerror) []const u8 {
         error.Busy => i18n.t.scan.errors.busy,
         error.Jammed => i18n.t.scan.errors.jammed,
         error.CoverOpen => i18n.t.scan.errors.cover_open,
+        error.NoDocument => i18n.t.scan.feeder_empty,
         error.Unsupported => i18n.t.scan.errors.unsupported,
         error.OutOfMemory => i18n.t.scan.errors.out_of_memory,
         error.NotFound => i18n.t.scan.errors.not_found,
@@ -2632,6 +2708,10 @@ fn uploadPreview(state: *State, ctx: context.Context) void {
 
 fn rollFile(state: *const State, ctx: context.Context, name: []const u8) ?[]u8 {
     const path = state.roll_path orelse return null;
+    if (currentCapture(state)) |page| {
+        if (std.mem.eql(u8, name, preview_file)) return page.path(ctx.gpa, path, .preview) catch null;
+        if (std.mem.eql(u8, name, preview_settings_file)) return page.path(ctx.gpa, path, .settings) catch null;
+    }
     return std.fs.path.join(ctx.gpa, &.{ path, name }) catch null;
 }
 
@@ -3112,4 +3192,258 @@ test "detecting again keeps only the boxes edited by hand" {
     state.boxes.items[1].hand = false;
     keepHandBoxes(&state);
     try std.testing.expectEqual(@as(?usize, null), state.selected);
+}
+
+// Whole acquisitions use the same frame editor as previews. Only where the pixels come from,
+// and what Add does with them, changes.
+fn currentCapture(state: *const State) ?captures.Page {
+    const id = state.capture_id orelse return null;
+    for (state.capture_pages) |page| if (page.id == id) return page;
+    return null;
+}
+
+fn reloadCaptures(state: *State, ctx: context.Context) !void {
+    const path = state.roll_path orelse return;
+    const pages = try captures.list(ctx.gpa, ctx.io, path);
+    ctx.gpa.free(state.capture_pages);
+    state.capture_pages = pages;
+}
+
+fn setScannerType(state: *State, ctx: context.Context, scanner_type: ScannerType) void {
+    if (scanner_type == state.scanner_type) return;
+    if (state.boxes_dirty) savePreviewSettings(state, ctx);
+    clearPreview(state, ctx);
+    state.capture_id = null;
+    state.scanner_type = scanner_type;
+    const path = state.roll_path orelse return;
+    const index = ctx.library.find(path) orelse return;
+    if (scanner_type == .feed_through) {
+        reloadCaptures(state, ctx) catch return;
+        if (state.capture_pages.len > 0) showCapture(state, ctx, state.capture_pages[state.capture_pages.len - 1].id) catch {};
+    } else loadPreview(state, ctx, index) catch {};
+}
+
+fn showCapture(state: *State, ctx: context.Context, id: u32) !void {
+    if (state.boxes_dirty) savePreviewSettings(state, ctx);
+    clearPreview(state, ctx);
+    state.capture_id = id;
+    const page = currentCapture(state) orelse return error.CaptureNotFound;
+    const path = state.roll_path orelse return error.NoRoll;
+    const index = ctx.library.find(path) orelse return error.RollNotFound;
+    loadPreview(state, ctx, index) catch |err| switch (err) {
+        error.FileNotFound => {
+            const picture = try captures.readPreview(ctx.gpa, ctx.io, path, page);
+            const dpi: [2]f32 = .{ page.dpi[0] * @as(f32, @floatFromInt(picture.width)) / @as(f32, @floatFromInt(page.width)), page.dpi[1] * @as(f32, @floatFromInt(picture.height)) / @as(f32, @floatFromInt(page.height)) };
+            setPreview(state, ctx, .{ .scan = picture, .dpi = dpi, .area = page.area });
+        },
+        else => return err,
+    };
+}
+
+fn drawSource(state: *State, panel: ScannerPanel, top: f32) f32 {
+    const caps = state.capabilities orelse return top;
+    if (caps.sources.count() < 2) return top;
+    var sources: [std.enums.values(scan.Source).len]scan.Source = undefined;
+    var source_labels: [sources.len][]const u8 = undefined;
+    var count: usize = 0;
+    var chosen: usize = 0;
+    var each = caps.sources.iterator();
+    while (each.next()) |source| {
+        sources[count] = source;
+        source_labels[count] = source.label();
+        if (source == caps.source) chosen = count;
+        count += 1;
+    }
+    var y = top;
+    y += gui.lineAt(panel.list, panel.x, y, theme.colors.text_secondary, i18n.t.scan.source) + gui.px(group_gap);
+    c.ImGui_BeginDisabled(panel.busy or state.scanning);
+    if (menu(panel, y, "source", source_labels[0..count], chosen)) |picked| if (state.worker) |worker| worker.submit(.{ .source = sources[picked] }) catch {};
+    c.ImGui_EndDisabled();
+    return y + gui.px(device_height + scanner_gap);
+}
+
+fn drawScannerType(state: *State, panel: ScannerPanel, top: f32) f32 {
+    var y = top;
+    y += gui.lineAt(panel.list, panel.x, y, theme.colors.text_secondary, i18n.t.scan.scanner_type) + gui.px(group_gap);
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, y));
+    c.ImGui_BeginDisabled(panel.busy or state.scanning);
+    if (gui.segmented("scanner type", &.{ i18n.t.scan.flatbed_scanner, i18n.t.scan.feed_through_scanner }, @backingInt(state.scanner_type))) |picked| {
+        state.scanner_type_chosen = true;
+        setScannerType(state, panel.ctx, @fromBackingInt(@intCast(picked)));
+    }
+    c.ImGui_EndDisabled();
+    y += gui.px(gui.segmented_box_height + group_gap);
+    if (state.scanner_type == .feed_through) {
+        if (state.capabilities) |caps| if (caps.transport.batch) {
+            c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, y));
+            c.ImGui_BeginDisabled(panel.busy or state.scanning);
+            _ = gui.checkbox(i18n.t.scan.capture_all, &state.capture_all);
+            c.ImGui_EndDisabled();
+            y += gui.px(pill_height + group_gap);
+        };
+    }
+    return y + gui.px(scanner_gap);
+}
+
+fn startCapture(state: *State, ctx: context.Context) void {
+    const worker = state.worker orelse return;
+    const caps = state.capabilities orelse return;
+    const path = state.roll_path orelse return;
+    const own_path = ctx.gpa.dupe(u8, path) catch return;
+    worker.submit(.{ .capture = .{ .request = .{ .source = caps.source, .film = scanner_film, .dpi = state.dpi, .deep = caps.deep, .infrared = state.infrared and caps.infrared }, .roll_path = own_path, .batch = state.capture_all and caps.transport.batch } }) catch {
+        ctx.gpa.free(own_path);
+        return;
+    };
+    state.capture_running = true;
+    state.scanning = true;
+    state.problem = null;
+}
+
+fn addCaptureFrames(state: *State, ctx: context.Context) void {
+    var page = currentCapture(state) orelse return;
+    if (page.assigned) return;
+    const preview = state.preview orelse return;
+    const path = state.roll_path orelse return;
+    const index = ctx.library.find(path) orelse return;
+    var regions: std.ArrayList(image.Area) = .empty;
+    defer regions.deinit(ctx.gpa);
+    for (state.boxes.items) |box| {
+        if (box.skip) continue;
+        const area = preview.imageArea(box.crop()) orelse continue;
+        // One pixel rectangle is used by both the RGB and its already aligned IR plane.
+        regions.append(ctx.gpa, captures.toPixels(area, .{ preview.scan.width, preview.scan.height }, .{ page.width, page.height }) catch continue) catch return;
+    }
+    if (regions.items.len == 0) return;
+    const r = &ctx.library.rolls.items[index];
+    var rgb_name: [80]u8 = undefined;
+    var ir_name: [80]u8 = undefined;
+    const added = r.addCaptured(ctx.gpa, ctx.io, page.name(&rgb_name, ".tif") catch return, if (page.infrared) page.name(&ir_name, ".ir.tif") catch return else null, page.width, page.height, page.dpi[0], regions.items, if (preview.axis == .y) 1 else 0) catch |err| {
+        ctx.notice.set("{s}: {s}", .{ i18n.t.scan.capture_failed, errorText(err) });
+        return;
+    };
+    page.assigned = true;
+    page.save(ctx.gpa, ctx.io, path) catch |err| std.log.err("can't mark capture assigned: {t}", .{err});
+    for (state.capture_pages) |*own| if (own.id == page.id) {
+        own.* = page;
+        break;
+    };
+    if (r.info.dpi == null) r.info.dpi = page.dpi[0];
+    r.saveInfo(ctx.io) catch {};
+    ctx.notice.set("{s}", .{gui.say(i18n.t.scan.scanned_frames, .{ added.count, regions.items.len })});
+}
+
+fn drawCaptureActions(state: *State, panel: ScannerPanel, y: f32, bottom: f32) void {
+    const add_y = @max(bottom - gui.px(scan_button_height), y + gui.px(scanner_gap + action_height + 2 * action_gap + scan_button_height));
+    const scan_y = add_y - gui.px(action_gap + scan_button_height);
+    const actions_y = scan_y - gui.px(action_gap + action_height);
+    const half = (panel.width - gui.px(action_gap)) / 2;
+    const page = currentCapture(state);
+    const busy = panel.busy or state.scanning;
+    const ready = state.capabilities != null and !busy and panel.roll_index != null;
+
+    // Preview and Detect stay in the same place as on a flatbed. A feeder preview is another
+    // complete acquisition at the preview resolution, never the source for adding final frames.
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, actions_y));
+    c.ImGui_BeginDisabled(!ready);
+    const preview_text = if (panel.phase == .previewing) gui.say(i18n.t.scan.previewing, .{percent(panel.worker)}) else i18n.t.scan.preview;
+    if (gui.buttonOf(.normal, gui.print("{s}##preview", .{preview_text}), gui.vec2(half / gui.scale, action_height))) startPreview(state, panel.ctx);
+    c.ImGui_EndDisabled();
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x + half + gui.px(action_gap), actions_y));
+    c.ImGui_BeginDisabled(state.preview == null or busy or (if (page) |p| p.assigned else false));
+    if (gui.buttonOf(.normal, i18n.t.scan.detect_frames, gui.vec2(half / gui.scale, action_height))) detect(state, panel.ctx, panel.roll_index);
+    c.ImGui_EndDisabled();
+
+    // Scan needs no preview or boxes: the driver returns a whole image at the chosen DPI.
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, scan_y));
+    c.ImGui_BeginDisabled(!ready);
+    if (gui.buttonOf(if (page == null) .primary else .normal, if (state.capture_running) i18n.t.scan.scanning else i18n.t.scan.scan, gui.vec2(panel.width / gui.scale, scan_button_height))) startCapture(state, panel.ctx);
+    c.ImGui_EndDisabled();
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, add_y));
+    c.ImGui_BeginDisabled(busy or state.preview == null or framesToScan(state) == 0 or (if (page) |p| p.assigned else true));
+    if (gui.buttonOf(.primary, i18n.t.scan.add_selected, gui.vec2(panel.width / gui.scale, scan_button_height))) addCaptureFrames(state, panel.ctx);
+    c.ImGui_EndDisabled();
+}
+
+fn drawCaptures(state: *State, ctx: context.Context) ?context.Workspace {
+    const list = c.ImGui_GetWindowDrawList();
+    const origin = c.ImGui_GetWindowPos();
+    const size = c.ImGui_GetWindowSize();
+    const x = origin.x + gui.px(panel_padding);
+    const width = size.x - gui.px(2 * panel_padding);
+    var y = origin.y + gui.px(panel_padding);
+    y += gui.headingAt(list, x, y, i18n.t.scan.captures_heading) + gui.px(scanner_gap);
+    y += gui.paragraphAt(list, x, y, width, theme.colors.text_tertiary, i18n.t.scan.capture_review_help) + gui.px(scanner_gap);
+    if (state.capture_pages.len == 0) y += gui.lineAt(list, x, y, theme.colors.text_secondary, i18n.t.scan.capture_none);
+    const list_height = @max(gui.px(60), origin.y + size.y - gui.px(panel_padding + 4 * (pill_height + group_gap) + scanner_gap) - y);
+    c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
+    _ = c.ImGui_BeginChild("capture list", gui.vec2(width, list_height), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_None);
+    for (state.capture_pages) |page| {
+        c.ImGui_PushIDInt(@intCast(page.id));
+        defer c.ImGui_PopID();
+        c.ImGui_BeginDisabled(state.scanning or (if (state.worker) |worker| worker.pending() else false));
+        const label = gui.print("{s} · {s}", .{ gui.say(i18n.t.scan.capture_name, .{page.id}), if (page.assigned) i18n.t.scan.capture_added else i18n.t.scan.capture_new });
+        if (gui.buttonOf(if (state.capture_id == page.id) .primary else .normal, label, gui.vec2(width / gui.scale, pill_height))) showCapture(state, ctx, page.id) catch |err| std.log.err("can't show capture: {t}", .{err});
+        c.ImGui_EndDisabled();
+        gui.textColored(theme.colors.text_tertiary, if (page.infrared) i18n.t.scan.capture_rgbi else i18n.t.scan.capture_rgb);
+    }
+    c.ImGui_EndChild();
+    y += list_height + gui.px(scanner_gap);
+    c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
+    if (state.capture_running) {
+        if (gui.buttonOf(.normal, i18n.t.scan.stop_capture, gui.vec2(width / gui.scale, pill_height))) if (state.worker) |w| w.cancelQueue();
+    } else if (currentCapture(state) != null) {
+        if (gui.buttonOf(.normal, i18n.t.scan.discard_capture, gui.vec2(width / gui.scale, pill_height))) state.discard_capture = true;
+        y += gui.px(pill_height + group_gap);
+        c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
+        if (gui.buttonOf(.normal, i18n.t.labels.workspace.develop, gui.vec2(width / gui.scale, pill_height))) return .develop;
+    }
+    if (state.capabilities) |caps| if (caps.transport.eject) {
+        c.ImGui_SetCursorScreenPos(gui.vec2(x, origin.y + size.y - gui.px(panel_padding + pill_height)));
+        c.ImGui_BeginDisabled(state.scanning or (if (state.worker) |w| w.pending() else true));
+        if (gui.buttonOf(.normal, i18n.t.scan.eject, gui.vec2(width / gui.scale, pill_height))) if (state.worker) |w| w.submit(.eject) catch {};
+        c.ImGui_EndDisabled();
+    };
+    if (state.discard_capture) drawDiscardCapture(state, ctx);
+    return null;
+}
+
+fn drawDiscardCapture(state: *State, ctx: context.Context) void {
+    const page = currentCapture(state) orelse {
+        state.discard_capture = false;
+        return;
+    };
+    if (!gui.beginDialog("discard capture")) {
+        state.discard_capture = false;
+        return;
+    }
+    defer c.ImGui_EndPopup();
+    gui.title(i18n.t.scan.discard_capture_title, fonts.title_size);
+    gui.textColored(theme.colors.text_tertiary, i18n.t.scan.discard_capture_help);
+    c.ImGui_Dummy(gui.vec2(0, gui.px(gui.dialog.gap)));
+    if (gui.buttonOf(.primary, i18n.t.scan.discard_capture, gui.vec2(0, gui.button_height))) {
+        const path = state.roll_path orelse return;
+        const index = ctx.library.find(path) orelse return;
+        var buffer: [80]u8 = undefined;
+        const name = page.name(&buffer, ".tif") catch return;
+        var protected = false;
+        for (ctx.library.rolls.items[index].frames.items) |frame| if (frame.scan != null and std.mem.eql(u8, frame.scan.?, name)) {
+            protected = true;
+            break;
+        };
+        captures.discard(ctx.gpa, ctx.io, path, page, protected) catch |err| {
+            ctx.notice.set("{s}: {s}", .{ i18n.t.scan.capture_failed, errorText(err) });
+            return;
+        };
+        clearPreview(state, ctx);
+        state.capture_id = null;
+        reloadCaptures(state, ctx) catch {};
+        if (state.capture_pages.len > 0) showCapture(state, ctx, state.capture_pages[state.capture_pages.len - 1].id) catch {};
+        state.discard_capture = false;
+        c.ImGui_CloseCurrentPopup();
+    }
+    c.ImGui_SameLineEx(0, gui.px(gui.dialog.gap));
+    if (gui.buttonOf(.normal, i18n.t.common.cancel, gui.vec2(0, gui.button_height))) {
+        state.discard_capture = false;
+        c.ImGui_CloseCurrentPopup();
+    }
 }

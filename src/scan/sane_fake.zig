@@ -36,7 +36,7 @@ const bed_mm = 100;
 const max_starts = 8;
 
 /// How the made-up scanner behaves.
-const Model = struct {
+pub const Model = struct {
     /// The size every scan comes out at, whatever area is asked for.
     width: usize = 5,
     height: usize = 4,
@@ -62,6 +62,12 @@ const Model = struct {
     padding: usize = 0,
     /// Whether it says how many lines are coming. Hand scanners and some feeders don't.
     knows_height: bool = true,
+    source_option: bool = true,
+    feeder: bool = false,
+    transport_options: bool = false,
+    pages: ?usize = null,
+    fail_after_pages: ?usize = null,
+    stop_after_scan: ?*std.atomic.Value(bool) = null,
     /// The most bytes one read gives. A small odd number makes lines span reads.
     chunk: usize = 7,
     /// What the first start returns, if not success.
@@ -131,7 +137,7 @@ const Option = struct {
     list: [max_strings + 1]?[*:0]const u8 = @splat(null),
 };
 
-const Id = enum(usize) { count, mode, source, depth, resolution, tl_x, tl_y, br_x, br_y, infrared };
+const Id = enum(usize) { count, mode, source, depth, resolution, tl_x, tl_y, br_x, br_y, infrared, page_loaded, eject };
 
 /// What the scanner was set to when a frame was started: copies, since the options change after.
 const Started = struct {
@@ -168,6 +174,8 @@ pub const Fake = struct {
     /// Whether a frame has started and hasn't ended yet, in its last line or in an error.
     sending: bool = false,
 
+    scans: usize = 0,
+    ejections: usize = 0,
     starts: usize = 0,
     started: [max_starts]Started = undefined,
     cancels: usize = 0,
@@ -175,7 +183,7 @@ pub const Fake = struct {
     cancels_while_sending: usize = 0,
 
     /// Sets `fake` up in place: its options point into it, so it can't move afterwards.
-    fn init(fake: *Fake, model: Model) void {
+    pub fn init(fake: *Fake, model: Model) void {
         fake.* = .{ .model = model, .options = undefined, .count = undefined };
         fake.addWord(.count, "", .int, .none);
         fake.addString(.mode, "mode", switch (model.infrared) {
@@ -184,6 +192,8 @@ pub const Fake = struct {
             else => &.{colour_mode},
         });
         fake.addString(.source, "source", if (model.infrared == .source) &.{ flatbed_source, film_source, infrared_source } else &.{ flatbed_source, film_source });
+        if (!model.source_option) fake.option(.source).descriptor.cap |= sane.cap_inactive;
+        if (model.feeder) fake.addString(.source, "source", &.{"Automatic Document Feeder"});
         fake.addWord(.depth, "depth", .int, .word_list);
         fake.option(.depth).descriptor.constraint = .{ .word_list = &fake.depths };
         fake.option(.depth).word = 8;
@@ -199,7 +209,14 @@ pub const Fake = struct {
             .switch_fourth_sample, .switch_frame_after_last, .switch_second_frame => true,
             else => false,
         };
-        fake.count = @intCast(fake.options.len - @intFromBool(!has_switch));
+        if (!has_switch) fake.option(.infrared).descriptor.cap |= sane.cap_inactive;
+        fake.addWord(.page_loaded, "page-loaded", .bool, .none);
+        fake.addWord(.eject, "eject", .button, .none);
+        if (!model.transport_options) {
+            fake.option(.page_loaded).descriptor.cap |= sane.cap_inactive;
+            fake.option(.eject).descriptor.cap |= sane.cap_inactive;
+        }
+        fake.count = @intCast(fake.options.len);
     }
 
     fn option(fake: *Fake, id: Id) *Option {
@@ -235,7 +252,7 @@ pub const Fake = struct {
     }
 
     /// The scanner, as `sane.Library.open` would return it, with no profile.
-    fn scanner(fake: *Fake) sane.Scanner {
+    pub fn scanner(fake: *Fake) sane.Scanner {
         return .{ .api = &fake.api, .handle = fake, .profile = null };
     }
 
@@ -318,6 +335,16 @@ pub const Fake = struct {
         const fake = of(handle);
         if (index < 0 or index >= fake.count) return .inval;
         const chosen = &fake.options[@intCast(index)];
+        if (chosen.descriptor.cap & sane.cap_inactive != 0) return .inval;
+        if (index == @backingInt(Id.page_loaded) and action == .get_value) {
+            const word: *Word = @ptrCast(@alignCast(value orelse return .inval));
+            word.* = @intFromBool(if (fake.model.pages) |pages| fake.scans < pages else true);
+            return .good;
+        }
+        if (index == @backingInt(Id.eject) and action == .set_value) {
+            fake.ejections += 1;
+            return .good;
+        }
         const pointer = value orelse return .inval;
         if (chosen.descriptor.type == .string) {
             const bytes: *[string_size]u8 = @ptrCast(pointer);
@@ -358,7 +385,12 @@ pub const Fake = struct {
             return fake.model.start_status;
         }
         // After a scan's last frame, a start is the start of another scan.
-        if (fake.next_frame == fake.planned) fake.planScan();
+        if (fake.next_frame == fake.planned) {
+            if (fake.model.fail_after_pages) |pages| if (fake.scans >= pages) return .jammed;
+            if (fake.model.pages) |pages| if (fake.scans >= pages) return .no_docs;
+            fake.scans += 1;
+            fake.planScan();
+        }
         fake.frame = fake.plan[fake.next_frame];
         fake.next_frame += 1;
         fake.sent = 0;
@@ -380,6 +412,7 @@ pub const Fake = struct {
         const total = line_bytes * fake.model.height;
         if (fake.sent == total) {
             fake.sending = false;
+            if (fake.lastFrame()) if (fake.model.stop_after_scan) |stop| stop.store(true, .release);
             return .eof;
         }
         const sample_bytes = fake.depth().bytes();
@@ -614,4 +647,53 @@ test "a scanner with no infrared scans in colour when infrared is asked for" {
     try fake.expectPicture(picture, .sixteen, false);
     try std.testing.expectEqual(@as(usize, 1), fake.starts);
     try std.testing.expectEqual(@as(usize, 0), fake.cancels_while_sending);
+}
+
+test "transport comes from capabilities, without moving film to inspect it" {
+    const gpa = std.testing.allocator;
+    var film: Fake = undefined;
+    film.init(.{ .source_option = false, .knows_height = false, .transport_options = true, .pages = 1 });
+    var scanner = film.scanner();
+    var caps = try scanner.capabilities(gpa, null);
+    defer caps.deinit(gpa);
+    try std.testing.expect(caps.transport.moving and caps.transport.batch and caps.transport.eject);
+    try std.testing.expectEqual(@as(usize, 0), film.starts);
+    try std.testing.expectEqual(@as(?bool, true), try scanner.pageLoaded());
+    film.scans = 1;
+    try std.testing.expectEqual(@as(?bool, false), try scanner.pageLoaded());
+    try scanner.eject();
+    try std.testing.expectEqual(@as(usize, 1), film.ejections);
+    var flatbed: Fake = undefined;
+    flatbed.init(.{ .transport_options = true });
+    var glass = flatbed.scanner();
+    var glass_caps = try glass.capabilities(gpa, .flatbed);
+    defer glass_caps.deinit(gpa);
+    try std.testing.expect(!glass_caps.transport.moving and !glass_caps.transport.batch);
+    var feeder: Fake = undefined;
+    feeder.init(.{ .feeder = true });
+    var adf = feeder.scanner();
+    var adf_caps = try adf.capabilities(gpa, .feeder);
+    defer adf_caps.deinit(gpa);
+    try std.testing.expect(adf_caps.transport.moving and adf_caps.transport.batch);
+    try std.testing.expectEqual(@as(?bool, null), try adf.pageLoaded());
+    try std.testing.expectError(error.Unsupported, adf.eject());
+}
+
+test "moving film cannot use an infrared pass that starts a second acquisition" {
+    const gpa = std.testing.allocator;
+    for ([_]Model{ .{ .knows_height = false, .infrared = .mode }, .{ .feeder = true, .infrared = .source } }) |model| {
+        var fake: Fake = undefined;
+        fake.init(model);
+        var scanner = fake.scanner();
+        var caps = try scanner.capabilities(gpa, if (model.feeder) .feeder else .transparency);
+        defer caps.deinit(gpa);
+        try std.testing.expect(!caps.infrared);
+        var progress: interface.Progress = .{};
+        var asked = request(true);
+        asked.source = caps.source;
+        var picture = try scanner.scan(gpa, asked, &progress);
+        defer picture.deinit(gpa);
+        try std.testing.expect(picture.infrared == null);
+        try std.testing.expectEqual(@as(usize, 1), fake.starts);
+    }
 }

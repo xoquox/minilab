@@ -37,6 +37,7 @@ pub const bundled_looks = @import("presets/looks/bundled.zig");
 /// Fitting looks to pairs of scans, and the user's saved looks.
 pub const looks = @import("looks/root.zig");
 pub const roll = @import("core/roll.zig");
+pub const captures = @import("core/captures.zig");
 /// Reading scans from PNM, TIFF and camera RAW files.
 pub const input = @import("core/input.zig");
 /// Evening out a camera roll's light with its flat field.

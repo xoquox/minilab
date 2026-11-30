@@ -1,6 +1,33 @@
 //! The messages of the Scan page, in English.
 
 pub const Messages = struct {
+    include_frame: [:0]const u8 = "Include this frame",
+    source: [:0]const u8 = "Source",
+    capture_resolution: [:0]const u8 = "Capture {0} · {1} dpi",
+    capture_rgb: [:0]const u8 = "RGB",
+    capture_rgbi: [:0]const u8 = "RGB + infrared",
+    scanner_type: [:0]const u8 = "Scanner type",
+    flatbed_scanner: [:0]const u8 = "Flatbed scanner",
+    feed_through_scanner: [:0]const u8 = "Feed-through scanner",
+    capture_help: [:0]const u8 = "Capture at the final resolution. Adjust the frames on the saved image.",
+    capture_all: [:0]const u8 = "Capture all loaded film",
+    add_selected: [:0]const u8 = "Add selected frames",
+    captures_heading: [:0]const u8 = "CAPTURES",
+    capture_name: [:0]const u8 = "Capture {0}",
+    capture_new: [:0]const u8 = "To review",
+    capture_added: [:0]const u8 = "Added to roll",
+    captured_count: [:0]const u8 = "Captured {0} scans",
+    capture_failed: [:0]const u8 = "Capture failed",
+    capture_none: [:0]const u8 = "No captures yet",
+    capture_review_help: [:0]const u8 = "Find and adjust frames, including half frames and panoramic crops. Add the selected frames to the roll when ready.",
+    discard_capture: [:0]const u8 = "Remove capture review",
+    discard_capture_title: [:0]const u8 = "Remove this capture?",
+    discard_capture_help: [:0]const u8 = "Unassigned source pixels will be deleted. Scans already used by frames stay in the roll.",
+    feeder_empty: [:0]const u8 = "No film at the input",
+    eject: [:0]const u8 = "Eject film",
+    ejected: [:0]const u8 = "Film released",
+    stop_capture: [:0]const u8 = "Stop after this scan",
+
     // The header's scanner line. It shows the scanner's name, then what it's doing.
     no_scanner: [:0]const u8 = "No scanner",
     looking_for_scanners: [:0]const u8 = "Looking for scanners",

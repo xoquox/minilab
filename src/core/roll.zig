@@ -404,6 +404,45 @@ pub const Roll = struct {
         return (try roll.addImageWith(gpa, io, scan, .{ .dpi = dpi, .infrared = infrared_plane })).first;
     }
 
+    /// Adds reviewed regions from pixels already saved in this roll. Every region refers to
+    /// the same RGB and aligned IR files; assigning a strip never copies it per frame.
+    pub fn addCaptured(roll: *Roll, gpa: std.mem.Allocator, io: Io, name: []const u8, plane_name: ?[]const u8, width: usize, height: usize, dpi: f32, regions: []const image.Area, turns: u2) !Added {
+        if (!std.math.isFinite(dpi) or dpi <= 0) return error.InvalidResolution;
+        if (!std.mem.eql(u8, name, std.fs.path.basename(name))) return error.BadScanName;
+        if (plane_name) |n| if (!std.mem.eql(u8, n, std.fs.path.basename(n))) return error.BadScanName;
+        for (regions) |area| if (!area.fitsIn(width, height)) return error.CropOutsideImage;
+        for ([_]?[]const u8{ name, plane_name }) |source| if (source) |n| {
+            const path = try std.fs.path.join(gpa, &.{ roll.path, scans_dir, n });
+            defer gpa.free(path);
+            try Io.Dir.cwd().access(io, path, .{});
+        };
+        const first = roll.frames.items.len;
+        errdefer {
+            for (first..roll.frames.items.len) |index| {
+                var buffer: [32]u8 = undefined;
+                const filename = std.fmt.bufPrint(&buffer, "{d:0>2}.json", .{roll.numberOf(index)}) catch continue;
+                const path = std.fs.path.join(gpa, &.{ roll.path, frames_dir, filename }) catch continue;
+                defer gpa.free(path);
+                Io.Dir.cwd().deleteFile(io, path) catch {};
+            }
+            roll.dropFramesFrom(first);
+        }
+        const a = roll.arena.allocator();
+        const own_name = try a.dupe(u8, name);
+        const own_plane = if (plane_name) |n| try a.dupe(u8, n) else null;
+        for (regions) |area| {
+            // A retry after an interrupted assignment must not add the same region twice.
+            for (roll.frames.items) |frame| {
+                if (frame.scan != null and std.mem.eql(u8, frame.scan.?, name) and frame.crop != null and
+                    std.meta.eql(frame.crop.?, area) and frame.quarter_turns == turns) break;
+            } else {
+                try roll.appendFrame(.{ .scan = own_name, .width = width, .height = height, .dpi = dpi, .infrared = own_plane, .crop = area, .quarter_turns = turns, .settings = .{ .kind = roll.info.kind, .dust = .{ .finder = roll.dustFinder(own_plane != null) } } });
+            }
+        }
+        for (first..roll.frames.items.len) |index| try roll.saveFrame(io, index);
+        return .{ .first = first, .count = roll.frames.items.len - first };
+    }
+
     /// What a new scan brings besides its pixels.
     const Extras = struct {
         dpi: ?f32 = null,
