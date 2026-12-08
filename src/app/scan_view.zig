@@ -37,7 +37,7 @@ const display_colour = @import("../platform/display_colour.zig");
 const scan_worker = @import("scan_worker.zig");
 const scan = scan_worker.scan;
 const captures = minilab.captures;
-const ScannerType = enum { flatbed, feed_through };
+const Acquisition = scan.Acquisition;
 const Worker = scan_worker.Worker;
 
 const image = minilab.image;
@@ -163,6 +163,8 @@ const same_frame_overlap = 0.3;
 
 const preview_file = "preview.ppm";
 const preview_settings_file = "preview.json";
+/// Version 1 replaces holder-edge detection on whole film acquisitions.
+const capture_framing_version = 1;
 const max_preview_bytes = 256 << 20;
 
 /// The film types the design offers, and what each means for the scanner and for detection.
@@ -455,6 +457,7 @@ const Saved = struct {
     opening_middle: ?f32 = null,
     detected: bool = false,
     holder: frames.Holder = .strip,
+    framing_version: u32 = 0,
     fit: frames.Fit = .format,
     boxes: []const Box = &.{},
 };
@@ -469,9 +472,9 @@ const Drag = union(enum) {
 
 pub const State = struct {
     worker: ?*Worker = null,
-    scanner_type: ScannerType = .flatbed,
-    scanner_type_chosen: bool = false,
-    capture_all: bool = false,
+    acquisition: Acquisition = .regions,
+    capture_all: bool = true,
+    capture_first: ?u32 = null,
     capture_running: bool = false,
     capture_pages: []captures.Page = &.{},
     capture_id: ?u32 = null,
@@ -661,7 +664,7 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
             if (state.capabilities) |*caps| caps.deinit(gpa);
             state.capabilities = opened.capabilities;
             state.device = opened.device;
-            if (!state.scanner_type_chosen) setScannerType(state, ctx, if (opened.capabilities.transport.moving) .feed_through else .flatbed);
+            updateAcquisition(state, ctx);
             state.problem = null;
             state.dpi = chooseDpi(opened.capabilities, state.dpi, ctx.preferences.values.scan_dpi);
             state.dpi_y = null;
@@ -677,6 +680,7 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
             state.device = reopened.device;
             state.problem = null;
             validateDpi(state, reopened.capabilities, ctx.preferences.values.scan_dpi);
+            updateAcquisition(state, ctx);
             return;
         },
         .failed => |failed| {
@@ -704,7 +708,7 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
             };
             const for_open = if (state.preview_for) |p| state.roll_path != null and std.mem.eql(u8, p, state.roll_path.?) else true;
             if (for_open) {
-                if (state.scanner_type == .feed_through) {
+                if (state.acquisition == .whole) {
                     if (state.boxes_dirty) savePreviewSettings(state, ctx);
                     clearPreview(state, ctx);
                     state.capture_id = null;
@@ -725,12 +729,14 @@ fn handleEvent(state: *State, ctx: context.Context, worker: *Worker, event: *sca
             }
             if (state.roll_path != null and std.mem.eql(u8, state.roll_path.?, captured.roll_path)) {
                 reloadCaptures(state, ctx) catch |err| std.log.err("can't list captures: {t}", .{err});
-                showCapture(state, ctx, captured.page.id) catch |err| std.log.err("can't show capture: {t}", .{err});
+                if (captureToReview(state, captured.page.id)) |id| showCapture(state, ctx, id) catch |err| std.log.err("can't show capture: {t}", .{err});
             }
         },
         .capture_done => |done| {
             state.capture_running = false;
             state.scanning = false;
+            if (state.capture_first) |id| showCapture(state, ctx, id) catch |err| std.log.err("can't show capture: {t}", .{err});
+            state.capture_first = null;
             if (done.err) |err| {
                 ctx.notice.set("{s}: {s}", .{ i18n.t.scan.capture_failed, errorText(err) });
             } else if (done.count == 0 and !done.cancelled) {
@@ -876,7 +882,10 @@ pub fn draw(state: *State, ctx: context.Context) ?context.Workspace {
         if (drawNoRoll()) next = .rolls;
     } else {
         c.ImGui_BeginDisabled(if (currentCapture(state)) |page| page.assigned else false);
-        drawMain(state, ctx, roll_index.?);
+        if (state.capture_running) {
+            gui.textColored(theme.colors.text, i18n.t.scan.capture_collecting);
+            gui.paragraph(theme.colors.text_secondary, i18n.t.scan.capture_collecting_help);
+        } else drawMain(state, ctx, roll_index.?);
         c.ImGui_EndDisabled();
     }
     theme.endViewer(on_viewer);
@@ -886,7 +895,7 @@ pub fn draw(state: *State, ctx: context.Context) ?context.Workspace {
     c.ImGui_SetCursorScreenPos(gui.vec2(top.x + available.x - right, top.y));
     c.ImGui_PushStyleColorImVec4(c.ImGuiCol_ChildBg, theme.colors.panel);
     _ = c.ImGui_BeginChild("queue", gui.vec2(right, available.y), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse);
-    if (state.scanner_type == .feed_through) {
+    if (state.acquisition == .whole) {
         if (drawCaptures(state, ctx)) |w| next = w;
     } else if (drawQueue(state, ctx)) |w| next = w;
     gui.edge(.left);
@@ -913,8 +922,8 @@ fn followRoll(state: *State, ctx: context.Context, roll_index: ?usize) void {
     state.capture_id = null;
     state.discard_capture = false;
     reloadCaptures(state, ctx) catch |err| std.log.err("can't list captures: {t}", .{err});
-    if (!state.scanner_type_chosen and state.capture_pages.len > 0) state.scanner_type = .feed_through;
-    if (state.scanner_type == .feed_through) {
+    state.acquisition = resolveAcquisition(state, ctx);
+    if (state.acquisition == .whole) {
         if (state.capture_pages.len > 0) showCapture(state, ctx, state.capture_pages[state.capture_pages.len - 1].id) catch {};
         return;
     }
@@ -924,9 +933,21 @@ fn followRoll(state: *State, ctx: context.Context, roll_index: ?usize) void {
     };
 }
 
-fn clearPreview(state: *State, ctx: context.Context) void {
-    if (state.preview) |*p| p.deinit(ctx.gpa, ctx.gpu);
+/// A Capture button can replace the preview after the viewer has already drawn it this frame.
+/// Keep its texture alive until those ImGui draw commands have been submitted to the GPU.
+fn retirePreview(state: *State, ctx: context.Context) void {
+    if (state.preview) |*p| {
+        if (p.texture) |texture| {
+            ctx.library.retire(texture);
+            p.texture = null;
+        }
+        p.deinit(ctx.gpa, ctx.gpu);
+    }
     state.preview = null;
+}
+
+fn clearPreview(state: *State, ctx: context.Context) void {
+    retirePreview(state, ctx);
     state.boxes.clearRetainingCapacity();
     state.selected = null;
     state.detect_note = null;
@@ -967,14 +988,14 @@ fn drawScanner(state: *State, ctx: context.Context, roll_index: ?usize) void {
     };
     var y = origin.y + gui.px(panel_padding);
     y += gui.headingAt(panel.list, panel.x, y, i18n.t.scan.scanner_heading) + gui.px(scanner_gap);
-    y = drawScannerType(state, panel, y);
+    y = drawBatchChoice(state, panel, y);
     y = drawDevice(state, panel, y);
     y = drawSetup(state, panel, y);
     y = drawSource(state, panel, y);
     y = drawFilmChoice(state, panel, y);
     y = drawResolution(state, panel, y);
     y = drawInfrared(state, panel, y);
-    if (state.scanner_type == .flatbed) y = drawMargin(state, panel, y);
+    if (state.acquisition == .regions) y = drawMargin(state, panel, y);
     y = drawFit(state, panel, y);
     drawActions(state, panel, y, origin.y + size.y - gui.px(panel_padding));
     c.ImGui_Dummy(gui.vec2(0, gui.px(panel_padding)));
@@ -1187,7 +1208,7 @@ fn drawFit(state: *State, panel: ScannerPanel, top: f32) f32 {
 /// Draws Preview, Detect frames and Scan at the bottom of the panel, which is at `bottom`, but no
 /// higher than `y`.
 fn drawActions(state: *State, panel: ScannerPanel, y: f32, bottom: f32) void {
-    if (state.scanner_type == .feed_through) return drawCaptureActions(state, panel, y, bottom);
+    if (state.acquisition == .whole) return drawCaptureActions(state, panel, y, bottom);
     const ctx = panel.ctx;
     const scan_y = @max(bottom - gui.px(scan_button_height), y + gui.px(scanner_gap + action_height + action_gap));
     const actions_y = scan_y - gui.px(action_gap + action_height);
@@ -1368,7 +1389,9 @@ pub fn drawSettingsPage(state: *State, ctx: context.Context, values: *Preference
     }
 
     const device = state.openDevice() orelse return;
-    const options = (state.capabilities orelse return).options orelse return;
+    const caps = state.capabilities orelse return;
+    drawAcquisitionSetting(state, ctx, device, caps, value_width, busy);
+    const options = caps.options orelse return;
     c.ImGui_Dummy(gui.vec2(0, gui.px(gui.dialog.gap)));
     const name = scannerName(device);
     const settings = &ctx.library.scanner_settings;
@@ -1420,6 +1443,34 @@ pub fn drawSettingsPage(state: *State, ctx: context.Context, values: *Preference
     }
     c.ImGui_EndDisabled();
     if (changed) sendRaw(state, ctx);
+}
+
+/// Workflow settings belong to the scanner and driver, even when raw options are unavailable.
+fn drawAcquisitionSetting(state: *State, ctx: context.Context, device: scan.Device, caps: scan.Capabilities, width: f32, busy: bool) void {
+    const name = scannerName(device);
+    const settings = &ctx.library.scanner_settings;
+    const override = settings.acquisition(name, device.driver);
+    const items = [_][]const u8{ i18n.t.scan.acquisition_auto, i18n.t.scan.acquisition_regions, i18n.t.scan.acquisition_whole };
+    const chosen: usize = if (override) |value| switch (value) {
+        .regions => 1,
+        .whole => 2,
+    } else 0;
+    pageLabel(i18n.t.scan.acquisition);
+    c.ImGui_BeginDisabled(busy or state.scanning or (if (state.worker) |w| w.pending() else true));
+    if (gui.combo("acquisition", &items, chosen, width)) |picked| {
+        const value: ?Acquisition = switch (picked) {
+            1 => .regions,
+            2 => .whole,
+            else => null,
+        };
+        if (settings.setAcquisition(ctx.io, name, device.driver, value)) |_| updateAcquisition(state, ctx) else |err| notSaved(ctx, err);
+    }
+    c.ImGui_EndDisabled();
+    c.ImGui_SetCursorPosX(c.ImGui_GetCursorPosX() + gui.px(page_label_width + gui.label_gap));
+    gui.paragraph(theme.colors.text_tertiary, if (caps.acquisition) |hint| switch (hint) {
+        .regions => i18n.t.scan.acquisition_detected_regions,
+        .whole => i18n.t.scan.acquisition_detected_whole,
+    } else i18n.t.scan.acquisition_unknown);
 }
 
 /// Which end of a long list of resolutions a menu keeps: the lowest for previews, the highest for
@@ -1963,8 +2014,8 @@ fn drawFrameSection(state: *State, ctx: context.Context, roll_index: usize, list
     const info = ctx.library.rolls.items[roll_index].info;
     const format = info.format.format();
     const preview = if (state.preview) |*p| p else {
-        y += titleAt(list, x, y, if (state.scanner_type == .feed_through) i18n.t.scan.capture_none else i18n.t.scan.no_preview_yet, null) + gui.px(section_gap);
-        _ = gui.paragraphAt(list, x, y, @min(width, gui.px(note_max_width)), theme.colors.text_secondary, if (state.scanner_type == .feed_through) i18n.t.scan.capture_help else i18n.t.scan.no_preview);
+        y += titleAt(list, x, y, if (state.acquisition == .whole) i18n.t.scan.capture_none else i18n.t.scan.no_preview_yet, null) + gui.px(section_gap);
+        _ = gui.paragraphAt(list, x, y, @min(width, gui.px(note_max_width)), theme.colors.text_secondary, if (state.acquisition == .whole) i18n.t.scan.capture_help else i18n.t.scan.no_preview);
         return;
     };
     const index = state.selected orelse {
@@ -1991,7 +2042,7 @@ fn drawFrameSection(state: *State, ctx: context.Context, roll_index: usize, list
     c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
     c.ImGui_BeginDisabled(state.scanning);
     var scanned = !box.skip;
-    if (gui.checkboxWith(if (state.scanner_type == .feed_through) i18n.t.scan.include_frame else i18n.t.scan.scan_this_frame, &scanned, .{ .gap = checkbox_gap, .height = gui.lineHeight(), .label_color = theme.colors.text })) {
+    if (gui.checkboxWith(if (state.acquisition == .whole) i18n.t.scan.include_frame else i18n.t.scan.scan_this_frame, &scanned, .{ .gap = checkbox_gap, .height = gui.lineHeight(), .label_color = theme.colors.text })) {
         box.skip = !scanned;
         state.boxes_dirty = true;
     }
@@ -2031,7 +2082,7 @@ fn drawShapeControls(state: *State, box: *Box, preview: *const Preview, format: 
     if (sliderRowAt(x, &y, width, "inset", i18n.t.scan.inset, &box.inset, 0, max_inset, "{d:.1}%", 0, i18n.t.scan.inset_help)) {
         markEdited(state, box);
     }
-    if (state.scanner_type == .flatbed) {
+    if (state.acquisition == .regions) {
         y += gui.px(slider_gap);
         if (sliderRowAt(x, &y, width, "rotation", i18n.t.scan.rotation, &box.rotation, -max_rotation, max_rotation, "{d:.1}°", box.detected_rotation, i18n.t.scan.rotation_help)) {
             markEdited(state, box);
@@ -2296,12 +2347,13 @@ fn addFrame(state: *State, gpa: std.mem.Allocator, preview: *const Preview, form
     const across_per_mm = preview.acrossPerMm();
     const opening = preview.firstFilm();
     const found = preview.opening(opening);
-    const height = if (found) |o| o.height else format.height_mm * across_per_mm;
+    const height = if (state.acquisition == .whole) @min(format.height_mm * across_per_mm, preview.acrossSize()) else if (found) |o| o.height else format.height_mm * across_per_mm;
     var box: Box = .{
         .along = preview.alongSize() / 2,
         .across = if (found) |o| o.middle else preview.acrossSize() / 2,
         .length = height * format.ratio(),
         .height = height,
+        .full_height = state.acquisition != .whole,
         .hand = true,
         .opening = opening,
     };
@@ -2372,7 +2424,7 @@ fn detect(state: *State, ctx: context.Context, roll_index: ?usize) void {
     const preview = if (state.preview) |*p| p else return;
     const r = roll_index orelse return;
     const format = ctx.library.rolls.items[r].info.format.format();
-    var detection = frames.detect.detect(ctx.gpa, preview.scan, preview.dpi[0], format, state.film.detectKind(), .{ .holder = state.holder() }) catch |err| {
+    var detection = frames.detect.detect(ctx.gpa, preview.scan, preview.dpi[0], format, state.film.detectKind(), .{ .holder = state.holder(), .format_band = state.acquisition == .whole }) catch |err| {
         state.detect_note = switch (err) {
             error.NoOpening => .no_opening,
             error.BadResolution => .bad_resolution,
@@ -2414,8 +2466,8 @@ fn detect(state: *State, ctx: context.Context, roll_index: ?usize) void {
     const across_per_mm = preview.acrossPerMm();
     for (openings, detection.openings[0..count], middle_sums[0..count], frame_counts[0..count]) |*o, found, sum, frame_count| {
         o.* = .{
-            .height = found.height_mm * across_per_mm,
-            .middle = if (frame_count > 0) sum / @as(f32, @floatFromInt(frame_count)) else found.middle_px,
+            .height = if (state.acquisition == .whole) preview.acrossSize() else found.height_mm * across_per_mm,
+            .middle = if (state.acquisition == .whole) preview.acrossSize() / 2 else if (frame_count > 0) sum / @as(f32, @floatFromInt(frame_count)) else found.middle_px,
             .film = found.film,
         };
     }
@@ -2718,7 +2770,7 @@ fn errorText(e: anyerror) []const u8 {
 // Receiving the preview, and keeping it with the roll.
 
 fn setPreview(state: *State, ctx: context.Context, picture: scan_worker.Preview) void {
-    if (state.preview) |*p| p.deinit(ctx.gpa, ctx.gpu);
+    retirePreview(state, ctx);
     state.preview = .{
         .scan = picture.scan,
         .dpi = picture.dpi,
@@ -2815,6 +2867,7 @@ fn savePreviewSettings(state: *State, ctx: context.Context) void {
         .openings = preview.openings,
         .detected = preview.detected,
         .holder = state.holder_choice,
+        .framing_version = if (state.capture_id != null) capture_framing_version else 0,
         .fit = state.fit,
         .boxes = state.boxes.items,
     };
@@ -2853,7 +2906,7 @@ fn loadPreview(state: *State, ctx: context.Context, roll_index: usize) !void {
     try state.boxes.appendSlice(gpa, saved.boxes);
     state.selected = if (state.boxes.items.len > 0) 0 else null;
     uploadPreview(state, ctx);
-    if (!saved.detected) {
+    if (!saved.detected or (state.capture_id != null and saved.framing_version < capture_framing_version)) {
         detect(state, ctx, roll_index);
         savePreviewSettings(state, ctx);
     }
@@ -3288,15 +3341,26 @@ fn reloadCaptures(state: *State, ctx: context.Context) !void {
     state.capture_pages = pages;
 }
 
-fn setScannerType(state: *State, ctx: context.Context, scanner_type: ScannerType) void {
-    if (scanner_type == state.scanner_type) return;
+/// A stored override wins over the current source, and saved captures remain reviewable offline.
+fn chooseAcquisition(override: ?Acquisition, hint: ?Acquisition, saved_captures: bool) Acquisition {
+    return override orelse hint orelse (if (saved_captures) @as(Acquisition, .whole) else .regions);
+}
+
+fn resolveAcquisition(state: *const State, ctx: context.Context) Acquisition {
+    const override = if (state.openDevice()) |device| ctx.library.scanner_settings.acquisition(scannerName(device), device.driver) else null;
+    return chooseAcquisition(override, if (state.capabilities) |caps| caps.acquisition else null, state.capture_pages.len > 0);
+}
+
+fn updateAcquisition(state: *State, ctx: context.Context) void {
+    const acquisition = resolveAcquisition(state, ctx);
+    if (acquisition == state.acquisition) return;
     if (state.boxes_dirty) savePreviewSettings(state, ctx);
     clearPreview(state, ctx);
     state.capture_id = null;
-    state.scanner_type = scanner_type;
+    state.acquisition = acquisition;
     const path = state.roll_path orelse return;
     const index = ctx.library.find(path) orelse return;
-    if (scanner_type == .feed_through) {
+    if (acquisition == .whole) {
         reloadCaptures(state, ctx) catch return;
         if (state.capture_pages.len > 0) showCapture(state, ctx, state.capture_pages[state.capture_pages.len - 1].id) catch {};
     } else loadPreview(state, ctx, index) catch {};
@@ -3341,27 +3405,22 @@ fn drawSource(state: *State, panel: ScannerPanel, top: f32) f32 {
     return y + gui.px(device_height + scanner_gap);
 }
 
-fn drawScannerType(state: *State, panel: ScannerPanel, top: f32) f32 {
-    var y = top;
-    y += gui.lineAt(panel.list, panel.x, y, theme.colors.text_secondary, i18n.t.scan.scanner_type) + gui.px(group_gap);
-    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, y));
+fn drawBatchChoice(state: *State, panel: ScannerPanel, top: f32) f32 {
+    if (state.acquisition != .whole) return top;
+    const caps = state.capabilities orelse return top;
+    if (!caps.transport.batch) return top;
+    c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, top));
     c.ImGui_BeginDisabled(panel.busy or state.scanning);
-    if (gui.segmented("scanner type", &.{ i18n.t.scan.flatbed_scanner, i18n.t.scan.feed_through_scanner }, @backingInt(state.scanner_type))) |picked| {
-        state.scanner_type_chosen = true;
-        setScannerType(state, panel.ctx, @fromBackingInt(@intCast(picked)));
-    }
+    _ = gui.checkbox(i18n.t.scan.capture_all, &state.capture_all);
     c.ImGui_EndDisabled();
-    y += gui.px(gui.segmented_box_height + group_gap);
-    if (state.scanner_type == .feed_through) {
-        if (state.capabilities) |caps| if (caps.transport.batch) {
-            c.ImGui_SetCursorScreenPos(gui.vec2(panel.x, y));
-            c.ImGui_BeginDisabled(panel.busy or state.scanning);
-            _ = gui.checkbox(i18n.t.scan.capture_all, &state.capture_all);
-            c.ImGui_EndDisabled();
-            y += gui.px(pill_height + group_gap);
-        };
-    }
-    return y + gui.px(scanner_gap);
+    return top + gui.px(pill_height + scanner_gap);
+}
+
+/// During collection, remember the first image without replacing the review on every page.
+fn captureToReview(state: *State, id: u32) ?u32 {
+    if (!state.capture_running) return id;
+    if (state.capture_first == null) state.capture_first = id;
+    return null;
 }
 
 fn startCapture(state: *State, ctx: context.Context) void {
@@ -3373,6 +3432,9 @@ fn startCapture(state: *State, ctx: context.Context) void {
         ctx.gpa.free(own_path);
         return;
     };
+    if (state.queue_roll) |previous| ctx.gpa.free(previous);
+    state.queue_roll = ctx.gpa.dupe(u8, path) catch null;
+    state.capture_first = null;
     state.capture_running = true;
     state.scanning = true;
     state.problem = null;
@@ -3452,7 +3514,9 @@ fn drawCaptures(state: *State, ctx: context.Context) ?context.Workspace {
     var y = origin.y + gui.px(panel_padding);
     y += gui.headingAt(list, x, y, i18n.t.scan.captures_heading) + gui.px(scanner_gap);
     y += gui.paragraphAt(list, x, y, width, theme.colors.text_tertiary, i18n.t.scan.capture_review_help) + gui.px(scanner_gap);
-    if (state.capture_pages.len == 0) y += gui.lineAt(list, x, y, theme.colors.text_secondary, i18n.t.scan.capture_none);
+    if (state.capture_running) {
+        y += gui.lineAt(list, x, y, theme.colors.text_secondary, i18n.t.scan.capture_collecting) + gui.px(group_gap);
+    } else if (state.capture_pages.len == 0) y += gui.lineAt(list, x, y, theme.colors.text_secondary, i18n.t.scan.capture_none);
     const list_height = @max(gui.px(60), origin.y + size.y - gui.px(panel_padding + 4 * (pill_height + group_gap) + scanner_gap) - y);
     c.ImGui_SetCursorScreenPos(gui.vec2(x, y));
     _ = c.ImGui_BeginChild("capture list", gui.vec2(width, list_height), c.ImGuiChildFlags_None, c.ImGuiWindowFlags_None);
@@ -3587,4 +3651,56 @@ test "native archive write failure still persists the working frame crop and tur
     var raw = try minilab.input.read(gpa, io, saved_path);
     defer raw.deinit(gpa);
     try std.testing.expectEqualSlices([3]u16, picture.pixels, raw.scan.pixels);
+}
+
+test "workflow follows the current source unless this scanner has an override" {
+    try std.testing.expectEqual(Acquisition.whole, chooseAcquisition(null, .whole, false));
+    try std.testing.expectEqual(Acquisition.regions, chooseAcquisition(null, .regions, true));
+    try std.testing.expectEqual(Acquisition.regions, chooseAcquisition(.regions, .whole, false));
+    try std.testing.expectEqual(Acquisition.whole, chooseAcquisition(.whole, .regions, false));
+    try std.testing.expectEqual(Acquisition.whole, chooseAcquisition(null, null, true));
+    try std.testing.expectEqual(Acquisition.regions, chooseAcquisition(null, null, false));
+}
+
+test "a batch keeps scanning instead of opening the review after its first image" {
+    var state: State = .{ .capture_running = true };
+    try std.testing.expectEqual(@as(?u32, null), captureToReview(&state, 3));
+    try std.testing.expectEqual(@as(?u32, null), captureToReview(&state, 4));
+    try std.testing.expectEqual(@as(?u32, 3), state.capture_first);
+    state.capture_running = false;
+    try std.testing.expectEqual(@as(?u32, 5), captureToReview(&state, 5));
+}
+
+test "switching captures retires the previous texture until this frame has been rendered" {
+    const gpa = std.testing.allocator;
+    var library: @import("library.zig").Library = undefined;
+    library.gpa = gpa;
+    library.retired = .empty;
+    defer library.retired.deinit(gpa);
+    // These are sentinels. Switching a preview must not pass either handle to SDL.
+    const texture: Texture = .{ .handle = @ptrFromInt(0x1000), .width = 2, .height = 2 };
+    const ctx: context.Context = .{
+        .gpa = gpa,
+        .io = std.testing.io,
+        .gpu = @ptrFromInt(0x2000),
+        .library = &library,
+        .develop = undefined,
+        .keys = undefined,
+        .notice = undefined,
+        .preferences = undefined,
+    };
+    var state: State = .{ .preview = .{
+        .scan = try image.Scan.init(gpa, 2, 2),
+        .dpi = .{ 300, 300 },
+        .area = default_film_area,
+        .axis = .y,
+        .texture = texture,
+    } };
+    clearPreview(&state, ctx);
+    try std.testing.expect(state.preview == null);
+    try std.testing.expectEqual(@as(usize, 1), library.retired.items.len);
+    try std.testing.expectEqual(texture.handle, library.retired.items[0].handle);
+    // Repeated cleanup must not queue the texture twice.
+    clearPreview(&state, ctx);
+    try std.testing.expectEqual(@as(usize, 1), library.retired.items.len);
 }

@@ -252,6 +252,14 @@ pub const Area = struct {
     }
 };
 
+/// How a source supplies images, rather than the physical shape of its scanner.
+pub const Acquisition = enum {
+    /// Selected areas can be scanned separately, for example on a flatbed.
+    regions,
+    /// Acquire a whole image before choosing its frames, for example from a feeder.
+    whole,
+};
+
 /// Transport features reported by the driver, independent of a device's model.
 pub const Transport = struct {
     /// Reading advances the medium, or the driver cannot know its height beforehand.
@@ -264,6 +272,8 @@ pub const Transport = struct {
 
 /// What one of a scanner's sources can do.
 pub const Capabilities = struct {
+    /// A suggested acquisition workflow for this source, or null when the driver cannot tell.
+    acquisition: ?Acquisition = null,
     transport: Transport = .{},
     /// Every source the scanner has.
     sources: std.EnumSet(Source),

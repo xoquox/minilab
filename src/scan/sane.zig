@@ -622,6 +622,7 @@ pub const Scanner = struct {
         const release = scanner.find("eject");
         const can_eject = if (release) |f| f.option.settable() and f.option.type == .button else false;
         return .{
+            .acquisition = scanner.acquisition(current),
             .transport = .{
                 .moving = moving,
                 .batch = current == .feeder or (moving and has_sensor),
@@ -888,8 +889,18 @@ pub const Scanner = struct {
     }
 
     fn isMoving(scanner: *Scanner, source: interface.Source) bool {
+        return scanner.acquisition(source) == .whole;
+    }
+
+    /// Unknown height is a workflow hint, not proof of a particular scanner model.
+    fn acquisition(scanner: *Scanner, source: interface.Source) ?interface.Acquisition {
+        if (source == .feeder) return .whole;
         var parameters: Parameters = undefined;
-        return source == .feeder or (scanner.api.get_parameters(scanner.handle, &parameters) == .good and parameters.lines < 0);
+        if (scanner.api.get_parameters(scanner.handle, &parameters) == .good) {
+            if (parameters.lines < 0) return .whole;
+            if (parameters.lines > 0) return .regions;
+        }
+        return null;
     }
 
     fn safeInfraredWay(scanner: *Scanner, source: interface.Source) ?InfraredWay {

@@ -120,6 +120,9 @@ pub const Options = struct {
     /// The image axis the strip runs along, or null to detect it.
     axis: ?Axis = null,
     holder: Holder = .strip,
+    /// Whole film acquisitions have no flatbed holder edges. Sample a central band of the
+    /// format's height instead, so clear perforations cannot become a tiny false opening.
+    format_band: bool = false,
     length_tolerance: f32 = default_length_tolerance,
     /// In density. Null uses the kind's default.
     gap_tolerance: ?f32 = null,
@@ -313,7 +316,12 @@ pub fn detect(
     const view: View = .init(plane, scan.width, scan.height, axis);
     const all_lines: Range = .{ .start = 0, .end = view.along };
 
-    const all_bands = try coarseBands(gpa, view, levels.threshold, all_lines, px_per_mm, nominal_height);
+    const band_height = @min(nominal_height, @as(f32, @floatFromInt(view.across)));
+    const band_start = (@as(f32, @floatFromInt(view.across)) - band_height) / 2;
+    const all_bands = if (options.format_band)
+        try gpa.dupe(Band, &.{.{ .near = @intFromFloat(@floor(band_start)), .far = @intFromFloat(@ceil(band_start + band_height)) }})
+    else
+        try coarseBands(gpa, view, levels.threshold, all_lines, px_per_mm, nominal_height);
     defer gpa.free(all_bands);
     if (all_bands.len == 0) return error.NoOpening;
     // Mounted slides are found in one opening, the widest.
@@ -325,12 +333,15 @@ pub fn detect(
     var placed: std.ArrayList(Placed) = .empty;
     defer placed.deinit(gpa);
     for (bands, 0..) |band, index| {
-        var edges = try fitOpening(gpa, view, levels.edge, all_lines, band, px_per_mm, options.max_skew_degrees);
-        if (format.size.perforationPitchMm()) |pitch| {
+        var edges: Edges = if (options.format_band) .{
+            .near = .{ .offset = band_start, .slope = 0 },
+            .far = .{ .offset = band_start + band_height, .slope = 0 },
+        } else try fitOpening(gpa, view, levels.edge, all_lines, band, px_per_mm, options.max_skew_degrees);
+        if (!options.format_band) if (format.size.perforationPitchMm()) |pitch| {
             if (edges.height(middle) > perforation_band_ratio * nominal_height) {
                 try leaveOutPerforations(gpa, view, &edges, all_lines, pitch * px_per_mm);
             }
-        }
+        };
 
         var profile: Profile = try .measure(gpa, view, edges, levels.threshold);
         defer profile.deinit(gpa);
@@ -2053,4 +2064,26 @@ test "a scan with no light band has no opening" {
     defer scan.deinit(testing_gpa);
     @memset(scan.pixels, @splat(40));
     try std.testing.expectError(error.NoOpening, detect(testing_gpa, scan, 100, formats.Standard.default.format(), .negative, .{}));
+}
+
+test "whole film acquisitions use picture-sized boxes despite exposed perforations" {
+    for ([_]Axis{ .x, .y }) |axis| {
+        var frames: [4]synthetic.Frame = undefined;
+        var strip = synthetic.strip135(&frames);
+        strip.axis = axis;
+        strip.across_mm = 36.5;
+        strip.opening_mm = 36.5;
+        strip.perforated = true;
+        strip.base = 0.16;
+        const format = formats.Standard.@"135_full_frame".format();
+        var detection = try detectSynthetic(strip, format, .{ .format_band = true });
+        defer detection.deinit(testing_gpa);
+        try std.testing.expectEqual(axis, detection.axis);
+        try std.testing.expectEqual(frames.len, detection.frames.len);
+        try std.testing.expectApproxEqAbs(format.height_mm, detection.opening_mm, 0.2);
+        for (detection.frames) |frame| {
+            const across: f32 = @floatFromInt(if (axis == .y) frame.area.width else frame.area.height);
+            try std.testing.expect(across * formats.mm_per_inch / strip.dpi >= format.height_mm - 1);
+        }
+    }
 }

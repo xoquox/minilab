@@ -62,6 +62,7 @@ pub const Model = struct {
     padding: usize = 0,
     /// Whether it says how many lines are coming. Hand scanners and some feeders don't.
     knows_height: bool = true,
+    parameters_status: sane.Status = .good,
     /// Whether the common resolution leaves axes alone or updates both, like epkowa.
     axes: enum { none, independent, coupled } = .none,
     source_option: bool = true,
@@ -404,6 +405,7 @@ pub const Fake = struct {
 
     fn getParameters(handle: sane.Handle, parameters: *sane.Parameters) callconv(.c) sane.Status {
         const fake = of(handle);
+        if (fake.model.parameters_status != .good) return fake.model.parameters_status;
         parameters.* = .{
             .format = fake.frame.format(),
             .last_frame = @intFromBool(fake.lastFrame()),
@@ -739,6 +741,7 @@ test "transport comes from capabilities, without moving film to inspect it" {
     var caps = try scanner.capabilities(gpa, null);
     defer caps.deinit(gpa);
     try std.testing.expect(caps.transport.moving and caps.transport.batch and caps.transport.eject);
+    try std.testing.expectEqual(@as(?interface.Acquisition, .whole), caps.acquisition);
     try std.testing.expectEqual(@as(usize, 0), film.starts);
     try std.testing.expectEqual(@as(?bool, true), try scanner.pageLoaded());
     film.scans = 1;
@@ -751,12 +754,14 @@ test "transport comes from capabilities, without moving film to inspect it" {
     var glass_caps = try glass.capabilities(gpa, .flatbed);
     defer glass_caps.deinit(gpa);
     try std.testing.expect(!glass_caps.transport.moving and !glass_caps.transport.batch);
+    try std.testing.expectEqual(@as(?interface.Acquisition, .regions), glass_caps.acquisition);
     var feeder: Fake = undefined;
     feeder.init(.{ .feeder = true });
     var adf = feeder.scanner();
     var adf_caps = try adf.capabilities(gpa, .feeder);
     defer adf_caps.deinit(gpa);
     try std.testing.expect(adf_caps.transport.moving and adf_caps.transport.batch);
+    try std.testing.expectEqual(@as(?interface.Acquisition, .whole), adf_caps.acquisition);
     try std.testing.expectEqual(@as(?bool, null), try adf.pageLoaded());
     try std.testing.expectError(error.Unsupported, adf.eject());
 }
@@ -778,4 +783,15 @@ test "moving film cannot use an infrared pass that starts a second acquisition" 
         try std.testing.expect(picture.infrared == null);
         try std.testing.expectEqual(@as(usize, 1), fake.starts);
     }
+}
+
+test "missing driver parameters leave the acquisition hint unknown without starting a scan" {
+    const gpa = std.testing.allocator;
+    var fake: Fake = undefined;
+    fake.init(.{ .parameters_status = .inval });
+    var scanner = fake.scanner();
+    var caps = try scanner.capabilities(gpa, null);
+    defer caps.deinit(gpa);
+    try std.testing.expectEqual(@as(?interface.Acquisition, null), caps.acquisition);
+    try std.testing.expectEqual(@as(usize, 0), fake.starts);
 }

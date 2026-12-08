@@ -11,7 +11,7 @@ scanners or platforms.
 
 ## Additions in this fork
 
-- **Film-feed scanners:** choose Flatbed or Feed-through, optionally preview, then capture whole
+- **Film-feed scanners:** workflow detection and per-scanner overrides in Settings, optional previews, then capture whole
   strips and select their frames afterwards. RGB, IR and native pixel grids are kept once per
   acquisition and shared by the selected frames. Batch capture and eject follow driver capabilities,
   without scanner-model checks. See [strip capture](docs/strip-capture.md).

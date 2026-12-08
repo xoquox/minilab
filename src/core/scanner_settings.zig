@@ -26,6 +26,8 @@ pub const Scanner = struct {
     driver: []const u8,
     /// The changes, one per option.
     raw: []const scan.RawSetting = &.{},
+    /// A workflow override, or null to follow the current source's driver hint.
+    acquisition: ?scan.Acquisition = null,
 };
 
 /// The layout of scanners.json.
@@ -67,6 +69,15 @@ pub const Settings = struct {
         return s.raw;
     }
 
+    pub fn acquisition(settings: *const Settings, name: []const u8, driver: []const u8) ?scan.Acquisition {
+        return if (settings.find(name, driver)) |s| s.acquisition else null;
+    }
+
+    /// Keeps raw options when the user changes only the acquisition workflow.
+    pub fn setAcquisition(settings: *Settings, io: Io, name: []const u8, driver: []const u8, value: ?scan.Acquisition) !void {
+        try settings.replace(io, name, driver, settings.raw(name, driver), value);
+    }
+
     /// Sets `option` on `name`'s scanner to `value`, or back to raw setup's own choice when it's
     /// null, and writes the file.
     pub fn set(settings: *Settings, io: Io, name: []const u8, driver: []const u8, option: []const u8, value: ?scan.RawValue) !void {
@@ -79,12 +90,12 @@ pub const Settings = struct {
             .choose => |choice| .{ .choose = try a.dupe(u8, choice) },
             else => v,
         } });
-        try settings.replace(io, name, driver, changes.items);
+        try settings.replace(io, name, driver, changes.items, settings.acquisition(name, driver));
     }
 
     /// Puts `name`'s scanner back to raw setup's own choices, and writes the file.
     pub fn reset(settings: *Settings, io: Io, name: []const u8, driver: []const u8) !void {
-        try settings.replace(io, name, driver, &.{});
+        try settings.replace(io, name, driver, &.{}, settings.acquisition(name, driver));
     }
 
     fn find(settings: *const Settings, name: []const u8, driver: []const u8) ?*const Scanner {
@@ -95,15 +106,17 @@ pub const Settings = struct {
     }
 
     /// Gives `name`'s scanner the changes `raw` (living in the arena), dropping it from the file
-    /// when there are none, and writes the file.
-    fn replace(settings: *Settings, io: Io, name: []const u8, driver: []const u8, raw_changes: []const scan.RawSetting) !void {
+    /// when both raw changes and a workflow override are absent, and writes the file.
+    fn replace(settings: *Settings, io: Io, name: []const u8, driver: []const u8, raw_changes: []const scan.RawSetting, workflow: ?scan.Acquisition) !void {
         const a = settings.arena.allocator();
         var scanners: std.ArrayList(Scanner) = .empty;
         for (settings.scanners) |s| {
             if (!std.mem.eql(u8, s.name, name) or !std.mem.eql(u8, s.driver, driver)) try scanners.append(a, s);
         }
-        if (raw_changes.len > 0) try scanners.append(a, .{ .name = try a.dupe(u8, name), .driver = try a.dupe(u8, driver), .raw = raw_changes });
+        if (raw_changes.len > 0 or workflow != null) try scanners.append(a, .{ .name = try a.dupe(u8, name), .driver = try a.dupe(u8, driver), .raw = raw_changes, .acquisition = workflow });
+        const previous = settings.scanners;
         settings.scanners = scanners.items;
+        errdefer settings.scanners = previous;
         try settings.save(io);
     }
 
@@ -172,4 +185,31 @@ test "scanner settings survive the file" {
     try std.testing.expectEqual(scan.RawValue.straight, scan.valueOf(raw, "gamma-table").?);
     try std.testing.expectEqual(scan.RawValue.leave, scan.valueOf(raw, "film-type").?);
     try std.testing.expectEqualStrings("Transparency Unit", scan.valueOf(raw, "source").?.choose);
+}
+
+test "workflow overrides survive reopening without replacing raw settings" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const library = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(library);
+    {
+        var settings = try Settings.load(gpa, io, library);
+        defer settings.deinit();
+        try settings.set(io, "Film adapter", "driver", "gamma", .{ .number = 1 });
+        try settings.setAcquisition(io, "Film adapter", "driver", .whole);
+        try settings.set(io, "Film adapter", "driver", "brightness", .{ .number = 0 });
+    }
+    var settings = try Settings.load(gpa, io, library);
+    defer settings.deinit();
+    try std.testing.expectEqual(@as(?scan.Acquisition, .whole), settings.acquisition("Film adapter", "driver"));
+    try std.testing.expectEqual(@as(usize, 2), settings.raw("Film adapter", "driver").len);
+    try std.testing.expectEqual(@as(?scan.Acquisition, null), settings.acquisition("Film adapter", "other driver"));
+    try std.testing.expectEqual(@as(?scan.Acquisition, null), settings.acquisition("Other scanner", "driver"));
+    try settings.reset(io, "Film adapter", "driver");
+    try std.testing.expectEqual(@as(?scan.Acquisition, .whole), settings.acquisition("Film adapter", "driver"));
+    try std.testing.expectEqual(@as(usize, 0), settings.raw("Film adapter", "driver").len);
+    try settings.setAcquisition(io, "Film adapter", "driver", null);
+    try std.testing.expectEqual(@as(usize, 0), settings.scanners.len);
 }
