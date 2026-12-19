@@ -97,6 +97,8 @@ pub const aliases = [_]Alias{
     .{ .name = "Silbersalz35 250D", .of = "Kodak Vision3 250D 5207", .source = silbersalz_source },
     .{ .name = "Silbersalz35 200T", .of = "Kodak Vision3 200T 5213", .source = silbersalz_source },
     .{ .name = "Silbersalz35 500T", .of = "Kodak Vision3 500T 5219", .source = silbersalz_source },
+    .{ .name = "Kosmo Foto Direktor", .of = "Eastman Double-X 5222", .source = "Kosmo Foto identifies Direktor as respooled Eastman 5222: https://kosmofoto.com/product/kosmo-foto-direktor-35mm/" },
+    .{ .name = "Reflx Lab 250D (ECN-2)", .of = "Kodak Vision3 250D 5207", .source = "Reflx Lab lists fresh 5207 with rem-jet intact and ECN-2 processing for both 35mm and 120" },
     .{ .name = "Reflx Lab 500T", .of = "Kodak Vision3 500T 5219", .source = "Reflx Lab's product page: \"Respooled from fresh 65mm Vision3\" 500T, rem-jet left on" },
     .{ .name = "Harman Phoenix 125", .of = "Harman Phoenix 200", .source = "HARMAN's Phoenix 125 data sheet (H26, August 2026) prints the same characteristic curves as Phoenix 200's: traced the same way, they agree within 0.003 D, with the same gammas to 0.001" },
     .{ .name = "Elektra 100", .of = "Kodak Aerocolor IV 2460", .source = "B&H's product page describes it as re-spooled Kodak Aerocolor IV (a retailer, not Kodak)" },
@@ -541,7 +543,62 @@ pub const stocks = [_]Stock{
         .gamma = .{ 0.65, 0.65, 0.65 },
         .density_range = null,
         .curves = null,
-        .source = "Kodak H-1-5222 (March 2026): its exposure indexes assume development to gamma 0.65; D-96, 7 min, 21 °C. Gamma measured with Status M (blue), not visual density. No base or range stated; curves are a raster image",
+        .source = "Kodak H-1-5222 (March 2026): its exposure indexes assume development to gamma 0.65; D-96, 7 min, 21 °C. Gamma measured with Status M (blue), not visual density. No curve is plotted for 7 min",
+    },
+    .{
+        .name = "Eastman Double-X 5222 (4 min)",
+        .maker = "Kodak",
+        .kind = .bw_negative,
+        .iso = 250,
+        .base_density = null,
+        .gamma = .{ 0.50, 0.50, 0.50 },
+        .density_range = null,
+        .curves = curve_data.eastman_double_x_4min,
+        .source = "Kodak H-1-5222 (March 2026), p. 3, D-96, 4 min, 21 °C, Status M blue, daylight 1/50 s. Gamma 0.50 as printed. Curve read from the 250 ppi image, log H in lux-seconds. The toe does not establish base plus fog",
+    },
+    .{
+        .name = "Eastman Double-X 5222 (5 min)",
+        .maker = "Kodak",
+        .kind = .bw_negative,
+        .iso = 250,
+        .base_density = null,
+        .gamma = .{ 0.56, 0.56, 0.56 },
+        .density_range = null,
+        .curves = curve_data.eastman_double_x_5min,
+        .source = "Kodak H-1-5222 (March 2026), p. 3, D-96, 5 min, 21 °C, Status M blue, daylight 1/50 s. Gamma 0.56 as printed. Curve read from the 250 ppi image, log H in lux-seconds. The toe does not establish base plus fog",
+    },
+    .{
+        .name = "Eastman Double-X 5222 (6.5 min)",
+        .maker = "Kodak",
+        .kind = .bw_negative,
+        .iso = 250,
+        .base_density = null,
+        .gamma = .{ 0.66, 0.66, 0.66 },
+        .density_range = null,
+        .curves = curve_data.eastman_double_x_6_5min,
+        .source = "Kodak H-1-5222 (March 2026), p. 3, D-96, 6.5 min, 21 °C, Status M blue, daylight 1/50 s. Gamma 0.66 as printed. Curve read from the 250 ppi image, log H in lux-seconds. The toe does not establish base plus fog",
+    },
+    .{
+        .name = "Eastman Double-X 5222 (9 min)",
+        .maker = "Kodak",
+        .kind = .bw_negative,
+        .iso = 250,
+        .base_density = null,
+        .gamma = .{ 0.84, 0.84, 0.84 },
+        .density_range = null,
+        .curves = curve_data.eastman_double_x_9min,
+        .source = "Kodak H-1-5222 (March 2026), p. 3, D-96, 9 min, 21 °C, Status M blue, daylight 1/50 s. Gamma 0.84 as printed. Curve read from the 250 ppi image, log H in lux-seconds. The toe does not establish base plus fog",
+    },
+    .{
+        .name = "Eastman Double-X 5222 (12 min)",
+        .maker = "Kodak",
+        .kind = .bw_negative,
+        .iso = 250,
+        .base_density = null,
+        .gamma = .{ 1.05, 1.05, 1.05 },
+        .density_range = null,
+        .curves = curve_data.eastman_double_x_12min,
+        .source = "Kodak H-1-5222 (March 2026), p. 3, D-96, 12 min, 21 °C, Status M blue, daylight 1/50 s. Gamma 1.05 as printed. Curve read from the 250 ppi image, log H in lux-seconds. The toe does not establish base plus fog",
     },
     .{
         .name = "Ilford Delta 400 Professional",
@@ -2141,6 +2198,56 @@ const curve_data = struct {
         1.565,
     });
     const lucky_shd100: [3][]const Point = .{ lucky_shd100_curve, lucky_shd100_curve, lucky_shd100_curve };
+    const eastman_double_x_4min_curve = sampled(&.{
+        -2.900, -2.800, -2.700, -2.600, -2.500, -2.400, -2.300, -2.200, -2.100, -2.000,
+        -1.900, -1.800, -1.700, -1.600, -1.500, -1.400, -1.300, -1.200, -1.100, -1.000,
+        -0.900, -0.800, -0.700, -0.600, -0.500, -0.400,
+    }, &.{
+        0.229, 0.242, 0.259, 0.264, 0.286, 0.314, 0.350, 0.391, 0.434, 0.479,
+        0.524, 0.571, 0.620, 0.670, 0.720, 0.772, 0.825, 0.877, 0.928, 0.979,
+        1.029, 1.078, 1.126, 1.170, 1.215, 1.259,
+    });
+    const eastman_double_x_4min: [3][]const Point = .{ eastman_double_x_4min_curve, eastman_double_x_4min_curve, eastman_double_x_4min_curve };
+    const eastman_double_x_5min_curve = sampled(&.{
+        -2.900, -2.800, -2.700, -2.600, -2.500, -2.400, -2.300, -2.200, -2.100, -2.000,
+        -1.900, -1.800, -1.700, -1.600, -1.500, -1.400, -1.300, -1.200, -1.100, -1.000,
+        -0.900, -0.800, -0.700, -0.600, -0.500, -0.400,
+    }, &.{
+        0.229, 0.242, 0.265, 0.295, 0.320, 0.353, 0.391, 0.436, 0.485, 0.539,
+        0.594, 0.649, 0.704, 0.760, 0.818, 0.876, 0.935, 0.993, 1.051, 1.107,
+        1.163, 1.217, 1.269, 1.318, 1.365, 1.407,
+    });
+    const eastman_double_x_5min: [3][]const Point = .{ eastman_double_x_5min_curve, eastman_double_x_5min_curve, eastman_double_x_5min_curve };
+    const eastman_double_x_6_5min_curve = sampled(&.{
+        -2.900, -2.800, -2.700, -2.600, -2.500, -2.400, -2.300, -2.200, -2.100, -2.000,
+        -1.900, -1.800, -1.700, -1.600, -1.500, -1.400, -1.300, -1.200, -1.100, -1.000,
+        -0.900, -0.800, -0.700, -0.600, -0.500, -0.400,
+    }, &.{
+        0.229, 0.242, 0.265, 0.308, 0.355, 0.404, 0.459, 0.519, 0.579, 0.639,
+        0.699, 0.761, 0.824, 0.891, 0.959, 1.027, 1.095, 1.163, 1.231, 1.297,
+        1.363, 1.425, 1.486, 1.543, 1.601, 1.656,
+    });
+    const eastman_double_x_6_5min: [3][]const Point = .{ eastman_double_x_6_5min_curve, eastman_double_x_6_5min_curve, eastman_double_x_6_5min_curve };
+    const eastman_double_x_9min_curve = sampled(&.{
+        -2.900, -2.800, -2.700, -2.600, -2.500, -2.400, -2.300, -2.200, -2.100, -2.000,
+        -1.900, -1.800, -1.700, -1.600, -1.500, -1.400, -1.300, -1.200, -1.100, -1.000,
+        -0.900, -0.800, -0.700, -0.600, -0.500,
+    }, &.{
+        0.277, 0.302, 0.338, 0.386, 0.445, 0.514, 0.593, 0.677, 0.762, 0.846,
+        0.927, 1.008, 1.087, 1.165, 1.241, 1.318, 1.394, 1.470, 1.545, 1.617,
+        1.687, 1.756, 1.822, 1.884, 1.943,
+    });
+    const eastman_double_x_9min: [3][]const Point = .{ eastman_double_x_9min_curve, eastman_double_x_9min_curve, eastman_double_x_9min_curve };
+    const eastman_double_x_12min_curve = sampled(&.{
+        -2.900, -2.800, -2.700, -2.600, -2.500, -2.400, -2.300, -2.200, -2.100, -2.000,
+        -1.900, -1.800, -1.700, -1.600, -1.500, -1.400, -1.300, -1.200, -1.100, -1.000,
+        -0.900, -0.800, -0.700, -0.600, -0.500, -0.400,
+    }, &.{
+        0.303, 0.333, 0.375, 0.429, 0.496, 0.576, 0.670, 0.774, 0.883, 0.994,
+        1.102, 1.208, 1.309, 1.410, 1.513, 1.616, 1.718, 1.821, 1.921, 2.019,
+        2.113, 2.204, 2.290, 2.372, 2.449, 2.517,
+    });
+    const eastman_double_x_12min: [3][]const Point = .{ eastman_double_x_12min_curve, eastman_double_x_12min_curve, eastman_double_x_12min_curve };
 };
 
 /// Zips a log exposure grid and the densities on it into curve points, at compile time.
